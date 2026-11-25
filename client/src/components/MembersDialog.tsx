@@ -1,3 +1,4 @@
+import React from 'react';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Users, Loader2 } from 'lucide-react';
@@ -15,7 +16,7 @@ import {
 
 type MemberInfo = { role: string; profile: Profile };
 
-export function MembersDialog({ officeId, officeName }: { officeId: string; officeName: string }) {
+export function MembersDialog({ officeId, officeName, trigger }: { officeId: string; officeName: string; trigger?: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const [members, setMembers] = useState<MemberInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,9 +51,11 @@ export function MembersDialog({ officeId, officeName }: { officeId: string; offi
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline">
-          <Users className="size-4 mr-2" /> Members
-        </Button>
+        {trigger || (
+          <Button size="sm" variant="outline">
+            <Users className="mr-2 h-4 w-4" /> Members
+          </Button>
+        )}
       </DialogTrigger>
       <DialogContent className="sm:max-w-md max-h-[80vh] flex flex-col">
         <DialogHeader>

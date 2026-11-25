@@ -67,26 +67,26 @@
 }
 
 /* Custom thin scrollbar for chat */
-.custom-scrollbar::-webkit-scrollbar {
+::-webkit-scrollbar {
   width: 5px;
   height: 5px;
 }
 
-.custom-scrollbar::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.custom-scrollbar::-webkit-scrollbar-thumb {
+::-webkit-scrollbar-thumb {
   background: hsl(var(--border));
   border-radius: 10px;
 }
 
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+::-webkit-scrollbar-thumb:hover {
   background: hsl(var(--muted-foreground));
 }
 
 /* Firefox support */
-.custom-scrollbar {
+* {
   scrollbar-width: thin;
   scrollbar-color: hsl(var(--border)) transparent;
 }

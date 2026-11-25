@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { DoorOpen, Pencil, Plus, Trash2, Check, X } from 'lucide-react';
+import { DoorOpen, Pencil, Plus, Trash2, Check, X, Users, UserPlus } from 'lucide-react';
 import { useAuth } from '../auth/AuthProvider';
 import {
   acceptInvite,
@@ -92,10 +92,10 @@ export function Dashboard() {
                     </div>
                     <div className="flex gap-2">
                       <Button size="sm" onClick={() => onAccept(inv.id)}>
-                        <Check /> Accept
+                        <Check className="mr-2 h-4 w-4" /> Accept
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => onDecline(inv.id)}>
-                        <X /> Decline
+                        <X className="mr-2 h-4 w-4" /> Decline
                       </Button>
                     </div>
                   </CardContent>
@@ -129,41 +129,64 @@ export function Dashboard() {
               const canInvite = isOwner || isAdmin;
               const displayRole = office.myRole.charAt(0).toUpperCase() + office.myRole.slice(1);
               return (
-                <Card key={office.id} className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-start justify-between gap-2">
-                      <CardTitle>{office.name}</CardTitle>
-                      <Badge variant={isOwner ? 'default' : isAdmin ? 'outline' : 'secondary'}>
+                <Card key={office.id} className="flex flex-col overflow-hidden transition-colors hover:border-primary/50 group">
+                  <CardHeader className="pb-4">
+                    <div className="flex items-start justify-between gap-4">
+                      <CardTitle className="truncate text-xl">{office.name}</CardTitle>
+                      <Badge variant={isOwner ? 'default' : isAdmin ? 'outline' : 'secondary'} className="shrink-0">
                         {displayRole}
                       </Badge>
                     </div>
                   </CardHeader>
-                  <CardContent className="flex flex-col gap-3">
-                    <div className="flex flex-wrap gap-2">
-                      <Button size="sm" onClick={() => navigate(`/office/${office.id}`)}>
-                        <DoorOpen /> Enter
-                      </Button>
-                      {canInvite && (
-                        <InviteDialog officeId={office.id} officeName={office.name} />
+                  <CardContent className="pb-5">
+                    <Button size="lg" className="w-full text-md h-12" onClick={() => navigate(`/office/${office.id}`)}>
+                      <DoorOpen className="mr-2 h-5 w-5" /> Enter Office
+                    </Button>
+                  </CardContent>
+                  {(canInvite || isOwner) && (
+                    <div className="bg-muted/40 flex items-center justify-between border-t px-4 py-2.5">
+                      <div className="flex items-center gap-1 -ml-2">
+                        {canInvite && (
+                          <InviteDialog 
+                            officeId={office.id} 
+                            officeName={office.name} 
+                            trigger={
+                              <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                                <UserPlus className="h-4 w-4 mr-2" /> Invite
+                              </Button>
+                            }
+                          />
+                        )}
+                        {isOwner && (
+                          <>
+                            <MembersDialog 
+                              officeId={office.id} 
+                              officeName={office.name} 
+                              trigger={
+                                <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                                  <Users className="h-4 w-4 mr-2" /> Members
+                                </Button>
+                              }
+                            />
+                            <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground" onClick={() => navigate(`/office/${office.id}/edit`)}>
+                              <Pencil className="h-4 w-4 mr-2" /> Edit
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                      {isOwner && (
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2 opacity-0 group-hover:opacity-100 transition-opacity"
+                          onClick={() => onDelete(office)}
+                          title="Delete office"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
                       )}
                     </div>
-                    {isOwner && (
-                      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/50">
-                        <MembersDialog officeId={office.id} officeName={office.name} />
-                        <Button size="sm" variant="outline" onClick={() => navigate(`/office/${office.id}/edit`)}>
-                          <Pencil /> Edit
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="ml-auto text-destructive hover:bg-destructive/10 hover:text-destructive"
-                          onClick={() => onDelete(office)}
-                        >
-                          <Trash2 />
-                        </Button>
-                      </div>
-                    )}
-                  </CardContent>
+                  )}
                 </Card>
               );
             })}
@@ -200,7 +223,7 @@ function CreateOfficeDialog({ onCreated }: { onCreated: (office: Office) => void
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button>
-          <Plus /> New office
+          <Plus className="mr-2 h-4 w-4" /> New office
         </Button>
       </DialogTrigger>
       <DialogContent>

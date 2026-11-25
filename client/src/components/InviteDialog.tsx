@@ -1,3 +1,4 @@
+import React from 'react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { UserPlus } from 'lucide-react';
@@ -16,7 +17,7 @@ import {
   DialogTrigger,
 } from './ui/dialog';
 
-export function InviteDialog({ officeId, officeName }: { officeId: string; officeName: string }) {
+export function InviteDialog({ officeId, officeName, trigger }: { officeId: string; officeName: string; trigger?: React.ReactNode }) {
   const { profile } = useAuth();
   const [open, setOpen] = useState(false);
   const [username, setUsername] = useState('');
@@ -51,9 +52,11 @@ export function InviteDialog({ officeId, officeName }: { officeId: string; offic
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
-          <UserPlus /> Invite
-        </Button>
+        {trigger || (
+          <Button variant="outline" size="sm">
+            <UserPlus className="mr-2 h-4 w-4" /> Invite
+          </Button>
+        )}
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>

@@ -1874,7 +1874,7 @@ export function OfficeRoom() {
               </div>
             ) : (
               <div className="flex flex-1 flex-col min-h-0">
-                <div ref={chatScrollRef} className="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-4">
+                <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-4">
                   {messages.length === 0 ? (
                     <div className="flex h-full flex-col items-center justify-center text-center text-muted-foreground">
                       <MessageCircle className="mb-2 size-8 opacity-20" />
