@@ -7,6 +7,7 @@ export interface Profile {
   username: string;
   display_name: string;
   color: string;
+  avatar_url?: string | null;
   created_at: string;
 }
 
@@ -49,7 +50,12 @@ export type ItemType =
   | 'rug'
   | 'door'
   | 'spawn'
-  | 'speaker';
+  | 'speaker'
+  | 'glass'
+  | 'shelf'
+  | 'whiteboard'
+  | 'coffee'
+  | 'booth';
 
 export interface LayoutItem {
   id: string;
@@ -83,6 +89,7 @@ export interface PresenceState {
   userId: string;
   name: string;
   color: string;
+  avatar_url?: string | null;
   x: number;
   y: number;
   /** Smoothed on-screen position (interpolates toward x/y); set by the renderer. */
@@ -92,13 +99,18 @@ export interface PresenceState {
   muted?: boolean;
   /** They've deafened themselves? (broadcast; shown on their avatar) */
   deafened?: boolean;
+  /** They are in Do Not Disturb mode? (broadcast; visual bubble) */
+  dnd?: boolean;
+  /** Accumulated distance walked on-screen (used for footstep sfx). */
+  distWalked?: number;
 }
 
-/** Broadcast when a user toggles their own mic-mute / deafen. */
+/** Broadcast when a user toggles their own mic-mute / deafen / dnd. */
 export interface StatusPayload {
   userId: string;
   muted: boolean;
   deafened: boolean;
+  dnd: boolean;
 }
 
 export interface MovePayload {
@@ -111,6 +123,20 @@ export interface SignalPayload {
   to: string;
   from: string;
   data: unknown;
+}
+
+export interface ChatMessagePayload {
+  userId: string;
+  name: string;
+  text: string;
+  timestamp: number;
+}
+
+/** Broadcast when a user reacts with an emoji. */
+export interface ReactionPayload {
+  userId: string;
+  emoji: string;
+  timestamp: number;
 }
 
 /**

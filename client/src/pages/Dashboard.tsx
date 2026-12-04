@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { DoorOpen, Pencil, Plus, Trash2, Check, X } from 'lucide-react';
+import { DoorOpen, Pencil, Plus, Trash2, Check, X, Users, UserPlus } from 'lucide-react';
 import { useAuth } from '../auth/AuthProvider';
 import {
   acceptInvite,
@@ -19,6 +19,7 @@ import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { Badge } from '../components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
+import { MembersDialog } from '../components/MembersDialog';
 import {
   Dialog,
   DialogContent,
@@ -33,13 +34,14 @@ type Invite = Awaited<ReturnType<typeof listMyInvites>>[number];
 export function Dashboard() {
   const { profile } = useAuth();
   const navigate = useNavigate();
-  const [offices, setOffices] = useState<Office[]>([]);
+  const [offices, setOffices] = useState<(Office & { myRole: string })[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [loading, setLoading] = useState(true);
 
   const refresh = async () => {
+    if (!profile) return;
     try {
-      const [o, i] = await Promise.all([listMyOffices(), listMyInvites()]);
+      const [o, i] = await Promise.all([listMyOffices(profile.id), listMyInvites()]);
       setOffices(o);
       setInvites(i);
     } catch (err) {
@@ -51,7 +53,7 @@ export function Dashboard() {
 
   useEffect(() => {
     refresh();
-  }, []);
+  }, [profile]);
 
   const onAccept = async (id: string) => {
     await acceptInvite(id);
@@ -90,10 +92,10 @@ export function Dashboard() {
                     </div>
                     <div className="flex gap-2">
                       <Button size="sm" onClick={() => onAccept(inv.id)}>
-                        <Check /> Accept
+                        <Check className="mr-2 h-4 w-4" /> Accept
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => onDecline(inv.id)}>
-                        <X /> Decline
+                        <X className="mr-2 h-4 w-4" /> Decline
                       </Button>
                     </div>
                   </CardContent>
@@ -120,40 +122,71 @@ export function Dashboard() {
             </CardContent>
           </Card>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 items-start">
             {offices.map((office) => {
               const isOwner = office.owner_id === profile?.id;
+              const isAdmin = office.myRole === 'admin';
+              const canInvite = isOwner || isAdmin;
+              const displayRole = office.myRole.charAt(0).toUpperCase() + office.myRole.slice(1);
               return (
-                <Card key={office.id} className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-start justify-between gap-2">
-                      <CardTitle>{office.name}</CardTitle>
-                      <Badge variant={isOwner ? 'default' : 'secondary'}>
-                        {isOwner ? 'Owner' : 'Member'}
+                <Card key={office.id} className="flex flex-col overflow-hidden transition-colors hover:border-primary/50 group">
+                  <CardHeader className="pb-4">
+                    <div className="flex items-start justify-between gap-4">
+                      <CardTitle className="truncate text-xl">{office.name}</CardTitle>
+                      <Badge variant={isOwner ? 'default' : isAdmin ? 'outline' : 'secondary'} className="shrink-0">
+                        {displayRole}
                       </Badge>
                     </div>
                   </CardHeader>
-                  <CardContent className="mt-auto flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => navigate(`/office/${office.id}`)}>
-                      <DoorOpen /> Enter
+                  <CardContent className="pb-5">
+                    <Button size="lg" className="w-full text-md h-12" onClick={() => navigate(`/office/${office.id}`)}>
+                      <DoorOpen className="mr-2 h-5 w-5" /> Enter Office
                     </Button>
-                    {isOwner && (
-                      <>
-                        <Button size="sm" variant="outline" onClick={() => navigate(`/office/${office.id}/edit`)}>
-                          <Pencil /> Edit
-                        </Button>
-                        <InviteDialog officeId={office.id} officeName={office.name} />
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive"
-                          onClick={() => onDelete(office)}
-                        >
-                          <Trash2 />
-                        </Button>
-                      </>
-                    )}
                   </CardContent>
+                  {(canInvite || isOwner) && (
+                    <div className="bg-muted/40 flex items-center justify-between border-t px-4 py-2.5">
+                      <div className="flex items-center gap-1 -ml-2">
+                        {canInvite && (
+                          <InviteDialog 
+                            officeId={office.id} 
+                            officeName={office.name} 
+                            trigger={
+                              <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                                <UserPlus className="h-4 w-4 mr-2" /> Invite
+                              </Button>
+                            }
+                          />
+                        )}
+                        {isOwner && (
+                          <>
+                            <MembersDialog 
+                              officeId={office.id} 
+                              officeName={office.name} 
+                              trigger={
+                                <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground">
+                                  <Users className="h-4 w-4 mr-2" /> Members
+                                </Button>
+                              }
+                            />
+                            <Button size="sm" variant="ghost" className="h-8 px-2 text-muted-foreground hover:text-foreground" onClick={() => navigate(`/office/${office.id}/edit`)}>
+                              <Pencil className="h-4 w-4 mr-2" /> Edit
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                      {isOwner && (
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2 opacity-0 group-hover:opacity-100 transition-opacity"
+                          onClick={() => onDelete(office)}
+                          title="Delete office"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </Card>
               );
             })}
@@ -190,7 +223,7 @@ function CreateOfficeDialog({ onCreated }: { onCreated: (office: Office) => void
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button>
-          <Plus /> New office
+          <Plus className="mr-2 h-4 w-4" /> New office
         </Button>
       </DialogTrigger>
       <DialogContent>

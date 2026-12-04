@@ -1,8 +1,9 @@
+import { playFootstep, resumeAudioContext } from '../office/sfx';
+import { RemoteTrack } from 'livekit-client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
-  ArrowLeft,
   Bell,
   BellOff,
   ChevronDown,
@@ -15,7 +16,13 @@ import {
   Mic,
   MicOff,
   Music,
-  Pencil,
+  ArrowLeft,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  MonitorOff,
+  PencilRuler,
+  MapPin,
   Play,
   Radio,
   Search,
@@ -23,11 +30,14 @@ import {
   Users,
   Volume2,
   VolumeX,
+  MessageCircle,
+  MinusCircle,
+  Send,
   X,
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthProvider';
-import { getOffice, getLivekitToken } from '../lib/api';
-import type { MusicState, Office, PresenceState } from '../types';
+import { getOffice, getLivekitToken, getMyRole } from '../lib/api';
+import type { MusicState, Office, PresenceState, ReactionPayload, ChatMessagePayload } from '../types';
 import { OfficeChannel } from '../office/realtime';
 import {
   isNotificationSupported,
@@ -45,6 +55,7 @@ import {
   drawAvatars,
   drawSpeakerPulses,
   highlightRoom,
+  drawReactions,
 } from '../office/render';
 import {
   AVATAR_RADIUS,
@@ -64,10 +75,10 @@ import {
 } from '../office/layout';
 import { Button } from '../components/ui/button';
 import { Avatar } from '../components/ui/avatar';
-import { Badge } from '../components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import { Joystick } from '../components/Joystick';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { InviteDialog } from '../components/InviteDialog';
 import { cn } from '../lib/utils';
 
 /** How close (px) to trail behind someone you're following. */
@@ -110,6 +121,90 @@ function loadSavedMusic(officeId: string): SpeakerMusic {
   }
 }
 
+function ScreenSharePlayer({ track, name, onClose }: { track: RemoteTrack; name: string; onClose: () => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      track.attach(videoRef.current);
+    }
+    return () => {
+      track.detach();
+    };
+  }, [track]);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      setIsFullscreen(!!document.fullscreenElement);
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  }, []);
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      containerRef.current?.requestFullscreen().catch((err) => {
+        console.warn(`Error attempting to enable fullscreen: ${err.message}`);
+      });
+    } else {
+      document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-background/90 p-4 backdrop-blur-sm">
+      <div 
+        ref={containerRef} 
+        className={cn(
+          "flex flex-col w-full",
+          isFullscreen ? "h-screen bg-black" : "max-w-5xl"
+        )}
+      >
+        {!isFullscreen && (
+          <div className="flex w-full items-center justify-between rounded-t-lg bg-card p-3 shadow-sm border border-b-0">
+            <h3 className="font-medium">{name}'s Screen</h3>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="icon" onClick={toggleFullscreen} title="Full screen">
+                <Maximize2 className="size-4" />
+              </Button>
+              <Button variant="ghost" size="icon" onClick={onClose} title="Close">
+                <X className="size-4" />
+              </Button>
+            </div>
+          </div>
+        )}
+        <div className={cn(
+          "group relative flex w-full items-center justify-center overflow-hidden bg-black",
+          isFullscreen ? "h-full" : "rounded-b-lg border shadow-lg"
+        )}>
+          <video 
+            ref={videoRef} 
+            autoPlay 
+            playsInline 
+            className={cn(
+              "w-full object-contain",
+              isFullscreen ? "h-full" : "max-h-[80vh]"
+            )} 
+          />
+          {isFullscreen && (
+            <Button 
+              variant="secondary" 
+              size="icon" 
+              onClick={toggleFullscreen} 
+              className="absolute top-4 right-4 opacity-0 transition-opacity group-hover:opacity-100"
+              title="Exit full screen"
+            >
+              <Minimize2 className="size-4" />
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function OfficeRoom() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -119,20 +214,25 @@ export function OfficeRoom() {
   const [error, setError] = useState<string | null>(null);
   const [micOk, setMicOk] = useState(false);
   const [muted, setMuted] = useState(true);
-  const [roster, setRoster] = useState<
-    {
-      id: string;
-      name: string;
-      color: string;
-      zone: string;
-      connected: boolean;
-      muted: boolean;
-      deafened: boolean;
-    }[]
-  >([]);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [remoteScreenShares, setRemoteScreenShares] = useState<Map<string, RemoteTrack>>(new Map());
+  const [messages, setMessages] = useState<ChatMessagePayload[]>([]);
+  const [activeTab, setActiveTab] = useState<"people" | "chat">("people");
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [messages, activeTab]);
+  const [chatInput, setChatInput] = useState('');
+  const [viewingScreenShare, setViewingScreenShare] = useState<string | null>(null);
+  const [roster, setRoster] = useState<RosterPerson[]>([]);
+  const [myRole, setMyRole] = useState<string>('member');
   const [inRoom, setInRoom] = useState<string | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [deafened, setDeafened] = useState(false);
+  const [dnd, setDnd] = useState(false);
   const [showRoster, setShowRoster] = useState(false);
   const [musicBySpeaker, setMusicBySpeaker] = useState<SpeakerMusic>({});
   /** YouTube titles resolved locally, per speaker. */
@@ -175,6 +275,8 @@ export function OfficeRoom() {
   const lastFrame = useRef(0);
   const micOkRef = useRef(false);
   const deafenedRef = useRef(false);
+  const dndRef = useRef(false);
+  const reactionsRef = useRef<ReactionPayload[]>([]);
   /** Speakers currently playing (read by the render loop for pulses). */
   const playingSpeakersRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -203,6 +305,9 @@ export function OfficeRoom() {
   useEffect(() => {
     deafenedRef.current = deafened;
   }, [deafened]);
+  useEffect(() => {
+    dndRef.current = dnd;
+  }, [dnd]);
 
   const [notifyPerm, setNotifyPerm] = useState<NotificationPermission>(() => getNotificationPermission());
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
@@ -259,12 +364,13 @@ export function OfficeRoom() {
   // Toggle mic mute. Deafen couples the mic (deafen → mute, undeafen → unmute
   // if a mic is available), mirroring Discord. Effects below sync the voice layer.
   const toggleMute = useCallback(() => {
-    if (deafenedRef.current || !micOkRef.current) return;
+    if (deafenedRef.current || dndRef.current || !micOkRef.current) return;
     void voiceRef.current?.resumeAudio();
     setMuted((m) => !m);
   }, []);
 
   const toggleDeafen = useCallback(() => {
+    if (dndRef.current) return;
     void voiceRef.current?.resumeAudio();
     setDeafened((d) => {
       const next = !d;
@@ -273,9 +379,34 @@ export function OfficeRoom() {
     });
   }, []);
 
+  const toggleDnd = useCallback(() => {
+    void voiceRef.current?.resumeAudio();
+    setDnd((d) => {
+      const next = !d;
+      if (next) {
+        setDeafened(true);
+        setMuted(true);
+      } else {
+        setDeafened(false);
+        setMuted(!micOkRef.current);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleScreenShare = useCallback(async () => {
+    if (!voiceRef.current) return;
+    const isCurrentlySharing = screenSharing;
+    const success = await voiceRef.current.setScreenShareEnabled(!isCurrentlySharing);
+    if (success) {
+      setScreenSharing(!isCurrentlySharing);
+    }
+  }, [screenSharing]);
+
   // Keyboard shortcuts: M = mute, Shift+M = deafen (avoids the WASD movement keys).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      resumeAudioContext();
       if (e.target instanceof HTMLInputElement) return;
       if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
@@ -283,20 +414,27 @@ export function OfficeRoom() {
         else toggleMute();
       }
     };
+    const onClick = () => resumeAudioContext();
+    
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('click', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('click', onClick);
+    };
   }, [toggleMute, toggleDeafen]);
 
   // Load the office record.
   useEffect(() => {
-    if (!id) return;
+    if (!id || !profile) return;
     getOffice(id)
       .then((o) => {
         setOffice(o);
         officeRef.current = o;
+        getMyRole(id, profile.id).then(setMyRole).catch(() => {});
       })
       .catch((e) => setError(e instanceof Error ? e.message : 'Could not open office'));
-  }, [id]);
+  }, [id, profile]);
 
   // Set up realtime + voice exactly once, when office + profile are ready.
   // Gating on this one-shot boolean (not the office/profile objects) prevents
@@ -310,6 +448,7 @@ export function OfficeRoom() {
       userId: profile.id,
       name: profile.display_name,
       color: profile.color,
+      avatar_url: profile.avatar_url,
       x: spawn.x,
       y: spawn.y,
     };
@@ -318,6 +457,25 @@ export function OfficeRoom() {
     const voice = new LiveKitVoice();
     voice.onConnectedChange = (ids) => (connectedRef.current = new Set(ids));
     voice.onAudioBlocked = (blocked) => setAudioBlocked(blocked);
+    voice.onScreenShareSubscribed = (identity, track) => {
+      setRemoteScreenShares((prev) => {
+        const next = new Map(prev);
+        next.set(identity, track);
+        return next;
+      });
+      const sharerName = playersRef.current.get(identity)?.name || 'Someone';
+      toast.info(`${sharerName} is sharing their screen nearby.`, {
+        action: { label: 'View', onClick: () => setViewingScreenShare(identity) },
+      });
+    };
+    voice.onScreenShareUnsubscribed = (identity) => {
+      setRemoteScreenShares((prev) => {
+        const next = new Map(prev);
+        next.delete(identity);
+        return next;
+      });
+      setViewingScreenShare((prev) => (prev === identity ? null : prev));
+    };
     const vr = voiceRanges(office.layout);
     voice.setRanges(vr.hearing, vr.full);
     voiceRef.current = voice;
@@ -385,12 +543,19 @@ export function OfficeRoom() {
         musicReceivedRef.current.add(state.speakerId);
         applyMusic(state);
       },
-      onStatus: ({ userId, muted: m, deafened: d }) => {
+      onStatus: ({ userId, muted: m, deafened: d, dnd }) => {
         const p = playersRef.current.get(userId);
         if (p) {
           p.muted = m;
           p.deafened = d;
+          p.dnd = dnd;
         }
+      },
+      onReaction: (r) => {
+        reactionsRef.current.push(r);
+      },
+      onChat: (msg) => {
+        setMessages((prev) => [...prev, msg].slice(-100));
       },
     });
     channelRef.current = channel;
@@ -439,16 +604,17 @@ export function OfficeRoom() {
     voiceRef.current?.setMutedPeers(mutedPeers);
   }, [mutedPeers]);
 
-  // Broadcast our own mute/deafen so others see it on our avatar + roster, and
+  // Broadcast our own mute/deafen/dnd so others see it on our avatar + roster, and
   // reflect it on our own local entry too.
   useEffect(() => {
     const me = profile ? playersRef.current.get(profile.id) : undefined;
     if (me) {
       me.muted = muted;
       me.deafened = deafened;
+      me.dnd = dnd;
     }
-    channelRef.current?.sendStatus(muted, deafened);
-  }, [muted, deafened, ready, profile]);
+    channelRef.current?.sendStatus(muted, deafened, dnd);
+  }, [muted, deafened, dnd, ready, profile]);
 
   // Mute or unmute another person's voice — just for yourself.
   const togglePeerMute = useCallback((userId: string) => {
@@ -659,8 +825,23 @@ export function OfficeRoom() {
   // Keyboard.
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return;
+      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea') return;
       keysRef.current.add(e.key.toLowerCase());
+
+      let key = e.key;
+      if (e.code === 'Digit1' || e.code === 'Numpad1') key = '1';
+      if (e.code === 'Digit2' || e.code === 'Numpad2') key = '2';
+      if (e.code === 'Digit3' || e.code === 'Numpad3') key = '3';
+
+      if (['1', '2', '3'].includes(key)) {
+        const emojis = { '1': '❤️', '2': '👍', '3': '😂' };
+        const emoji = emojis[key as keyof typeof emojis];
+        channelRef.current?.sendReaction(emoji);
+        if (profile?.id) {
+          reactionsRef.current.push({ userId: profile.id, emoji, timestamp: Date.now() });
+        }
+      }
     };
     const up = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
     const blur = () => keysRef.current.clear();
@@ -672,7 +853,7 @@ export function OfficeRoom() {
       window.removeEventListener('keyup', up);
       window.removeEventListener('blur', blur);
     };
-  }, []);
+  }, [profile?.id]);
 
   // Proximity + roster refresh (every 250ms). Presence is tracked once on
   // join — never on a timer — because repeated track() drops the channel.
@@ -745,10 +926,12 @@ export function OfficeRoom() {
             id: p.userId,
             name: p.userId === profile.id ? `${p.name} (you)` : p.name,
             color: p.color,
+            avatar_url: p.avatar_url,
             zone: zoneLabelAt(layout, p.x, p.y),
             connected: connected.has(p.userId),
             muted: !!p.muted,
             deafened: !!p.deafened,
+            dnd: !!p.dnd,
           })),
       );
     }, 250);
@@ -831,6 +1014,16 @@ export function OfficeRoom() {
             y: me.y + (dy / len) * speed,
           };
           const next = resolveMove(layout, me, target);
+          
+          const moved = Math.hypot(next.x - me.x, next.y - me.y);
+          if (moved > 0.1) {
+            me.distWalked = (me.distWalked || 0) + moved;
+            if (me.distWalked > 45) {
+              me.distWalked = 0;
+              playFootstep(0, 100, 200); // hear our own footsteps fully
+            }
+          }
+          
           me.x = next.x;
           me.y = next.y;
           const now = performance.now();
@@ -855,12 +1048,27 @@ export function OfficeRoom() {
           if (p.rx === undefined || p.ry === undefined) {
             p.rx = p.x;
             p.ry = p.y;
+            p.distWalked = 0;
           } else if (Math.hypot(p.x - p.rx, p.y - p.ry) > CELL * 4) {
             p.rx = p.x; // big jump (join/teleport) → snap, don't glide across the floor
             p.ry = p.y;
           } else {
-            p.rx += (p.x - p.rx) * smooth;
-            p.ry += (p.y - p.ry) * smooth;
+            const dx = (p.x - p.rx) * smooth;
+            const dy = (p.y - p.ry) * smooth;
+            p.rx += dx;
+            p.ry += dy;
+
+            const moved = Math.hypot(dx, dy);
+            if (moved > 0.1) {
+              p.distWalked = (p.distWalked || 0) + moved;
+              // A footstep every ~45 pixels walked
+              if (p.distWalked > 45) {
+                p.distWalked = 0;
+                const dist = audioDistance(layout, me, p);
+                const vr = voiceRanges(layout);
+                playFootstep(dist, vr.full, vr.hearing);
+              }
+            }
           }
         }
 
@@ -877,6 +1085,10 @@ export function OfficeRoom() {
           followingRef.current,
           voiceRanges(layout).hearing,
         );
+
+        const currentMs = Date.now();
+        reactionsRef.current = reactionsRef.current.filter((r) => currentMs - r.timestamp < 3000);
+        drawReactions(ctx, playersRef.current, reactionsRef.current, currentMs);
       }
       raf = requestAnimationFrame(tick);
     };
@@ -898,66 +1110,181 @@ export function OfficeRoom() {
   }
 
   const isOwner = office.owner_id === profile?.id;
-  const connectedCount = roster.filter((r) => r.connected).length;
+  const myZone = roster.find((r) => r.id === profile?.id)?.zone;
+  const me = roster.find((r) => r.id === profile?.id);
+  const others = roster.filter((r) => r.id !== profile?.id);
+  const earshot = others.filter((r) => r.connected);
+  const away = others.filter((r) => !r.connected);
+  const talking = roster.filter((r) => !r.muted && !r.deafened).length;
 
   return (
     <div className="flex h-screen flex-col bg-background">
-      <header className="flex h-14 items-center justify-between border-b px-4">
-        <div className="flex items-center gap-3">
-          <Button variant="ghost" size="sm" onClick={() => navigate('/dashboard')}>
-            <ArrowLeft /> Leave
-          </Button>
-          <h1 className="font-semibold">{office.name}</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          {isNotificationSupported() && (
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={handleNotificationToggle}
-              title={
-                notifyPerm === 'denied'
-                  ? 'Notifications blocked by browser settings'
-                  : notifyPerm === 'default'
-                  ? 'Enable desktop notifications'
-                  : notificationsEnabled
-                  ? 'Notifications enabled (click to mute)'
-                  : 'Notifications muted (click to unmute)'
-              }
-              aria-label="Toggle notifications"
-            >
-              {notifyPerm === 'denied' || !notificationsEnabled ? (
-                <BellOff className="h-4 w-4 text-muted-foreground" />
-              ) : (
-                <Bell className={cn('h-4 w-4', notifyPerm === 'granted' ? 'text-primary' : 'text-foreground')} />
+      <header className="relative z-40 flex h-16 shrink-0 items-center gap-3 border-b bg-background px-3 sm:px-4">
+        {/* Leave + office identity */}
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard')}
+            title="Leave office"
+            className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-destructive/30 bg-destructive/10 pl-2 pr-3 text-sm font-semibold text-destructive outline-none transition-colors hover:border-destructive hover:bg-destructive hover:text-destructive-foreground focus-visible:ring-2 focus-visible:ring-destructive"
+          >
+            <ArrowLeft className="size-[18px]" strokeWidth={2.25} />
+            Leave
+          </button>
+          <span className="hidden h-6 w-px bg-border sm:block" aria-hidden="true" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="truncate text-[15px] font-semibold leading-5">{office.name}</h1>
+              {isOwner && (
+                <span className="hidden rounded-md border px-1.5 py-px text-[10px] font-medium uppercase tracking-wide text-muted-foreground sm:inline">
+                  Owner
+                </span>
               )}
-            </Button>
-          )}
-          <ThemeToggle />
-          {isOwner && (
-            <Button variant="outline" size="sm" onClick={() => navigate(`/office/${office.id}/edit`)}>
-              <Pencil /> Edit
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant={muted ? 'secondary' : 'default'}
-            disabled={!micOk || deafened}
-            onClick={toggleMute}
-            title={micOk ? 'Toggle microphone (M)' : 'Microphone unavailable'}
-          >
-            {muted ? <MicOff /> : <Mic />}
-            {muted ? 'Muted' : 'Live'}
-          </Button>
-          <Button
-            size="sm"
-            variant={deafened ? 'destructive' : 'secondary'}
-            onClick={toggleDeafen}
-            title="Toggle deafen — silence everyone (Shift+M)"
-          >
-            {deafened ? <HeadphoneOff /> : <Headphones />}
-            {deafened ? 'Deafened' : 'Deafen'}
-          </Button>
+            </div>
+            <p className="flex items-center gap-1.5 truncate text-xs leading-4 text-muted-foreground">
+              <MapPin className="size-3 shrink-0" />
+              <span className="truncate">{myZone || 'Walking around'}</span>
+            </p>
+          </div>
+        </div>
+
+        {/* Presence: who's here */}
+        <div
+          className="mx-auto hidden items-center gap-2.5 rounded-full border bg-muted/40 py-1 pl-1 pr-3 md:flex"
+          title={`${roster.length} in this office`}
+        >
+          <div className="flex -space-x-2">
+            {roster.slice(0, 5).map((r) => (
+              <Avatar key={r.id} name={r.name.replace(' (you)', '')} color={r.color} className="size-7 text-[10px]" />
+            ))}
+            {roster.length > 5 && (
+              <span className="inline-flex size-7 items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground ring-2 ring-background">
+                +{roster.length - 5}
+              </span>
+            )}
+          </div>
+          <span className="flex items-center gap-1.5 text-xs font-medium tabular-nums">
+            <span className="relative flex size-2">
+              <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-60" />
+              <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
+            </span>
+            {roster.length} online
+          </span>
+        </div>
+
+        <div className="ml-auto flex items-center gap-2 md:ml-0">
+          {/* Voice controls */}
+          <div className="flex items-center gap-1 rounded-xl border bg-muted/40 p-1">
+            <button
+              type="button"
+              disabled={!micOk || deafened}
+              onClick={toggleMute}
+              title={micOk ? (muted ? 'Unmute microphone (M)' : 'Mute microphone (M)') : 'Microphone unavailable'}
+              aria-pressed={!muted}
+              className={cn(
+                'flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+                muted
+                  ? 'text-muted-foreground hover:bg-background hover:text-foreground'
+                  : 'bg-emerald-500 text-white shadow-sm hover:bg-emerald-500/90',
+              )}
+            >
+              {muted ? <MicOff className="size-[18px]" strokeWidth={1.75} /> : <Mic className="size-[18px]" strokeWidth={1.75} />}
+              <span className="hidden lg:inline">{muted ? 'Muted' : 'Live'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleDeafen}
+              title={deafened ? 'Undeafen (Shift+M)' : 'Deafen — silence everyone (Shift+M)'}
+              aria-pressed={deafened}
+              className={cn(
+                'flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                deafened
+                  ? 'bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90'
+                  : 'text-muted-foreground hover:bg-background hover:text-foreground',
+              )}
+            >
+              {deafened ? (
+                <HeadphoneOff className="size-[18px]" strokeWidth={1.75} />
+              ) : (
+                <Headphones className="size-[18px]" strokeWidth={1.75} />
+              )}
+              <span className="hidden lg:inline">{deafened ? 'Deafened' : 'Deafen'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleDnd}
+              title={dnd ? 'Turn off Do Not Disturb' : 'Do Not Disturb — mute, deafen, and show focus bubble'}
+              aria-pressed={dnd}
+              className={cn(
+                'flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                dnd
+                  ? 'bg-amber-500 text-amber-950 shadow-sm hover:bg-amber-500/90'
+                  : 'text-muted-foreground hover:bg-background hover:text-foreground',
+              )}
+            >
+              <MinusCircle className="size-[18px]" strokeWidth={1.75} />
+              <span className="hidden lg:inline">DND</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleScreenShare}
+              title={screenSharing ? 'Stop sharing screen' : 'Share screen'}
+              aria-pressed={screenSharing}
+              className={cn(
+                'flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                screenSharing
+                  ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90'
+                  : 'text-muted-foreground hover:bg-background hover:text-foreground',
+              )}
+            >
+              {screenSharing ? (
+                <MonitorOff className="size-[18px]" strokeWidth={1.75} />
+              ) : (
+                <Monitor className="size-[18px]" strokeWidth={1.75} />
+              )}
+              <span className="hidden lg:inline">{screenSharing ? 'Stop' : 'Share'}</span>
+            </button>
+          </div>
+
+          {/* Utilities */}
+          <div className="flex items-center">
+            {isNotificationSupported() && (
+              <button
+                type="button"
+                onClick={handleNotificationToggle}
+                title={
+                  notifyPerm === 'denied'
+                    ? 'Notifications blocked by browser settings'
+                    : notifyPerm === 'default'
+                    ? 'Enable desktop notifications'
+                    : notificationsEnabled
+                    ? 'Notifications on (click to mute)'
+                    : 'Notifications muted (click to unmute)'
+                }
+                aria-label="Toggle notifications"
+                className="grid size-9 place-items-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {notifyPerm === 'denied' || !notificationsEnabled ? (
+                  <BellOff className="size-[18px]" strokeWidth={1.75} />
+                ) : (
+                  <Bell className="size-[18px]" strokeWidth={1.75} />
+                )}
+              </button>
+            )}
+            <ThemeToggle className="rounded-lg text-muted-foreground hover:text-foreground [&_svg]:size-[18px]" />
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => navigate(`/office/${office.id}/edit`)}
+                title="Edit office layout"
+                aria-label="Edit office layout"
+                className="grid size-9 place-items-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <PencilRuler className="size-[18px]" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+
         </div>
       </header>
 
@@ -1318,19 +1645,32 @@ export function OfficeRoom() {
           )}
         >
           {/* Header */}
-          <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold leading-tight">In this office</h2>
-              <p className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground">
-                <span className="tabular-nums">{roster.length} here</span>
-                <span aria-hidden>·</span>
-                <span className="flex items-center gap-1 tabular-nums">
-                  <span className="size-1.5 rounded-full bg-emerald-500" />
-                  {connectedCount} in earshot
-                </span>
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
+          <div className="border-b px-5 pb-4 pt-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex gap-4">
+                <button
+                  onClick={() => setActiveTab('people')}
+                  className={cn(
+                    "text-lg font-semibold leading-tight tracking-tight pb-1 border-b-2 transition-colors",
+                    activeTab === 'people' ? "border-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  People
+                </button>
+                <button
+                  onClick={() => setActiveTab('chat')}
+                  className={cn(
+                    "text-lg font-semibold leading-tight tracking-tight pb-1 border-b-2 transition-colors",
+                    activeTab === 'chat' ? "border-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  Chat
+                </button>
+              </div>
+              <div className="-mr-1.5 -mt-1 flex shrink-0 items-center gap-2">
+              {(myRole === 'owner' || myRole === 'admin') && (
+                <InviteDialog officeId={office.id} officeName={office.name} />
+              )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
@@ -1361,7 +1701,7 @@ export function OfficeRoom() {
                     </li>
                     <li className="flex gap-2.5">
                       <Users className="mt-0.5 size-4 shrink-0 text-foreground" />
-                      <span>Tap an avatar to follow them. Tap a name in the list to mute them for yourself.</span>
+                      <span>Tap an avatar to follow them. Use the buttons next to a name to follow or mute someone just for you.</span>
                     </li>
                     <li className="flex gap-2.5">
                       <Music className="mt-0.5 size-4 shrink-0 text-foreground" />
@@ -1381,17 +1721,26 @@ export function OfficeRoom() {
                   </div>
                 </DropdownMenuContent>
               </DropdownMenu>
-              <button
-                onClick={() => setShowRoster(false)}
-                className="rounded-md p-1.5 text-muted-foreground hover:bg-accent md:hidden"
-                aria-label="Close"
-              >
-                <X className="size-[18px]" />
-              </button>
+                <button
+                  onClick={() => setShowRoster(false)}
+                  className="rounded-md p-1.5 text-muted-foreground hover:bg-accent md:hidden"
+                  aria-label="Close"
+                >
+                  <X className="size-[18px]" />
+                </button>
+              </div>
+            </div>
+            {/* Stats */}
+            <div className="mt-4 grid grid-cols-3 gap-2">
+              <Stat label="In office" value={roster.length} />
+              <Stat label="In earshot" value={earshot.length} tone="emerald" />
+              <Stat label="Mic on" value={talking} tone="violet" />
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="min-h-0 flex-1 flex flex-col">
+            {activeTab === 'people' ? (
+              <div className="flex-1 overflow-y-auto pb-6">
             {/* Status banners */}
             {(!micOk || inRoom || following) && (
               <div className="space-y-2 px-5 pt-4">
@@ -1425,81 +1774,358 @@ export function OfficeRoom() {
               </div>
             )}
 
-            {/* People */}
-            <section className="px-5 py-4">
-              <div className="mb-2 flex items-center justify-between">
-                <SectionLabel>People</SectionLabel>
-                {mutedPeers.size > 0 && (
-                  <button
-                    onClick={() => setMutedPeers(new Set())}
-                    className="text-xs font-medium text-primary hover:underline"
-                  >
-                    Unmute {mutedPeers.size}
-                  </button>
-                )}
-              </div>
-              <ul className="-mx-2 space-y-0.5">
-
-                {roster.map((r) => {
-                  const isSelf = r.id === profile?.id;
-                  const peerMuted = mutedPeers.has(r.id);
-                  return (
-                    <li
-                      key={r.id}
+            {/* You */}
+            {me && (
+              <section className="px-5 pt-4">
+                <div className="relative overflow-hidden rounded-xl border bg-gradient-to-br from-muted/70 to-background p-3">
+                  <div
+                    className="pointer-events-none absolute -right-8 -top-8 size-24 rounded-full opacity-20 blur-2xl"
+                    style={{ background: me.color }}
+                  />
+                  <div className="relative flex items-center gap-3">
+                    <PersonAvatar person={me} size="lg" live={!muted && !deafened} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">{stripYou(me.name)}</p>
+                      <p className="mt-0.5 flex items-center gap-1 truncate text-xs text-muted-foreground">
+                        <MapPin className="size-3 shrink-0" />
+                        {me.zone}
+                      </p>
+                    </div>
+                    <span
                       className={cn(
-                        'flex items-center gap-3 rounded-lg px-2 py-2',
-                        !isSelf && 'cursor-pointer transition hover:bg-accent',
+                        'inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold',
+                        dnd
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                          : deafened
+                          ? 'bg-destructive/15 text-destructive'
+                          : muted
+                          ? 'bg-muted text-muted-foreground'
+                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
                       )}
-                      onClick={isSelf ? undefined : () => togglePeerMute(r.id)}
-                      title={isSelf ? undefined : peerMuted ? 'Unmute for yourself' : 'Mute for yourself'}
                     >
-                      <Avatar name={r.name} color={r.color} className="size-8" />
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={cn(
-                            'truncate text-sm font-medium leading-tight',
-                            peerMuted && 'text-muted-foreground line-through',
-                          )}
-                        >
-                          {r.name}
-                          {isSelf && <span className="ml-1 font-normal text-muted-foreground">(you)</span>}
-                        </p>
-                        <p className="mt-0.5 truncate text-xs text-muted-foreground">{r.zone}</p>
+                      {dnd ? (
+                        <MinusCircle className="size-3" />
+                      ) : deafened ? (
+                        <HeadphoneOff className="size-3" />
+                      ) : muted ? (
+                        <MicOff className="size-3" />
+                      ) : (
+                        <Mic className="size-3" />
+                      )}
+                      {dnd ? 'Focusing' : deafened ? 'Deafened' : muted ? 'Muted' : 'Live'}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {others.length === 0 ? (
+              <div className="flex flex-col items-center px-8 py-12 text-center">
+                <div className="mb-3 grid size-12 place-items-center rounded-full bg-muted">
+                  <Users className="size-5 text-muted-foreground" />
+                </div>
+                <p className="text-sm font-medium">It's quiet in here</p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  You're the only one in {office.name} right now. Teammates show up here as soon as they join.
+                </p>
+              </div>
+            ) : (
+              <>
+                {mutedPeers.size > 0 && (
+                  <div className="mx-5 mt-4 flex items-center justify-between rounded-lg bg-muted/60 px-3 py-2 text-xs">
+                    <span className="flex items-center gap-1.5 text-muted-foreground">
+                      <VolumeX className="size-3.5" />
+                      {mutedPeers.size} muted for you
+                    </span>
+                    <button
+                      onClick={() => setMutedPeers(new Set())}
+                      className="font-semibold text-foreground hover:underline"
+                    >
+                      Unmute all
+                    </button>
+                  </div>
+                )}
+                <PeopleGroup
+                  title="Within earshot"
+                  hint="They can hear you"
+                  dot="bg-emerald-500"
+                  people={earshot}
+                  following={following}
+                  mutedPeers={mutedPeers}
+                  onFollow={(id) => setFollowing((cur) => (cur === id ? null : id))}
+                  onMute={togglePeerMute}
+                  screenShares={remoteScreenShares}
+                  onViewScreen={(id) => setViewingScreenShare(id)}
+                />
+                <PeopleGroup
+                  title="Out of range"
+                  hint="Walk closer to talk"
+                  dot="bg-muted-foreground/40"
+                  people={away}
+                  following={following}
+                  mutedPeers={mutedPeers}
+                  onFollow={(id) => setFollowing((cur) => (cur === id ? null : id))}
+                  onMute={togglePeerMute}
+                  screenShares={remoteScreenShares}
+                  onViewScreen={(id) => setViewingScreenShare(id)}
+                />
+              </>
+            )}
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col min-h-0">
+                <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-4">
+                  {messages.length === 0 ? (
+                    <div className="flex h-full flex-col items-center justify-center text-center text-muted-foreground">
+                      <MessageCircle className="mb-2 size-8 opacity-20" />
+                      <p className="text-sm">No messages yet.</p>
+                      <p className="mt-1 text-xs">Chat with anyone currently in the office.</p>
+                    </div>
+                  ) : (
+                    messages.map((msg, i) => (
+                      <div key={i} className={cn("flex flex-col max-w-[85%]", msg.userId === profile?.id ? "ml-auto items-end" : "mr-auto items-start")}>
+                        <span className="text-[10px] text-muted-foreground mb-1 ml-1">{msg.name}</span>
+                        <div className={cn("rounded-2xl px-3 py-2 text-sm", msg.userId === profile?.id ? "bg-primary text-primary-foreground rounded-br-sm" : "bg-muted text-foreground rounded-bl-sm")}>
+                          {msg.text}
+                        </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
-                        {following === r.id && !isSelf && (
-                          <Footprints className="size-4 text-amber-500" aria-label="Following" />
-                        )}
-                        {r.deafened ? (
-                          <HeadphoneOff className="size-4" aria-label="Deafened themselves" />
-                        ) : r.muted ? (
-                          <MicOff className="size-4" aria-label="Muted themselves" />
-                        ) : null}
-                        {!isSelf && peerMuted ? (
-                          <VolumeX className="size-4 text-destructive" aria-label="Muted for you" />
-                        ) : r.connected ? (
-                          <Badge variant="success" className="px-2">
-                            <Volume2 className="size-3.5" />
-                          </Badge>
-                        ) : !isSelf ? (
-                          <Volume2 className="size-4 opacity-30" aria-label="Out of earshot" />
-                        ) : null}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
+                    ))
+                  )}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!chatInput.trim()) return;
+                    channelRef.current?.sendChat(chatInput, profile?.display_name || 'Someone');
+                    setMessages((prev) => [...prev, { userId: profile?.id || '', name: profile?.display_name || 'Me', text: chatInput, timestamp: Date.now() }].slice(-100));
+                    setChatInput('');
+                  }}
+                  className="border-t p-3"
+                >
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Type a message..."
+                      className="flex-1 rounded-full border bg-background px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-primary/20"
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                    />
+                    <Button type="submit" size="icon" className="shrink-0 rounded-full" disabled={!chatInput.trim()}>
+                      <Send className="size-4" />
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            )}
           </div>
         </aside>
       </div>
+      {viewingScreenShare && remoteScreenShares.has(viewingScreenShare) && (
+        <ScreenSharePlayer
+          track={remoteScreenShares.get(viewingScreenShare)!}
+          name={playersRef.current.get(viewingScreenShare)?.name || 'Someone'}
+          onClose={() => setViewingScreenShare(null)}
+        />
+      )}
     </div>
   );
 }
 
-function SectionLabel({ children }: { children: React.ReactNode }) {
-  return <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{children}</h3>;
+type RosterPerson = {
+  id: string;
+  name: string;
+  color: string;
+  avatar_url?: string | null;
+  zone: string;
+  connected: boolean;
+  muted: boolean;
+  deafened: boolean;
+  dnd: boolean;
+};
+
+const stripYou = (name: string) => name.replace(/ \(you\)$/, '');
+
+function Stat({ label, value, tone }: { label: string; value: number; tone?: 'emerald' | 'violet' }) {
+  return (
+    <div className="rounded-lg border bg-muted/30 px-2.5 py-2">
+      <p
+        className={cn(
+          'text-lg font-semibold leading-none tabular-nums',
+          tone === 'emerald' && 'text-emerald-600 dark:text-emerald-400',
+          tone === 'violet' && 'text-violet-600 dark:text-violet-400',
+        )}
+      >
+        {value}
+      </p>
+      <p className="mt-1 truncate text-[11px] text-muted-foreground">{label}</p>
+    </div>
+  );
 }
+
+/** Avatar with a presence dot and a tiny mic/headphone badge. */
+function PersonAvatar({
+  person,
+  size = 'md',
+  live,
+}: {
+  person: RosterPerson;
+  size?: 'md' | 'lg';
+  live?: boolean;
+}) {
+  const isLive = live ?? (!person.muted && !person.deafened);
+  return (
+    <span className="relative shrink-0">
+      <Avatar
+        name={stripYou(person.name)}
+        color={person.color}
+        src={person.avatar_url ?? undefined}
+        className={cn(size === 'lg' ? 'size-11 text-sm' : 'size-9', isLive && 'ring-2 ring-emerald-500/70 ring-offset-2 ring-offset-background')}
+      />
+      {(person.muted || person.deafened || person.dnd) && (
+        <span className={cn(
+          "absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full border-2 border-background",
+          person.dnd ? "bg-amber-500 text-amber-950" : "bg-muted text-muted-foreground"
+        )}>
+          {person.dnd ? <MinusCircle className="size-2.5" /> : person.deafened ? <HeadphoneOff className="size-2.5" /> : <MicOff className="size-2.5" />}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function PeopleGroup({
+  title,
+  hint,
+  dot,
+  people,
+  following,
+  mutedPeers,
+  onFollow,
+  onMute,
+  screenShares,
+  onViewScreen,
+}: {
+  title: string;
+  hint: string;
+  dot: string;
+  people: RosterPerson[];
+  following: string | null;
+  mutedPeers: Set<string>;
+  onFollow: (id: string) => void;
+  onMute: (id: string) => void;
+  screenShares?: Map<string, RemoteTrack>;
+  onViewScreen?: (id: string) => void;
+}) {
+  if (people.length === 0) return null;
+  return (
+    <section className="px-5 pt-5 last:pb-5">
+      <div className="mb-2 flex items-baseline justify-between">
+        <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <span className={cn('size-1.5 rounded-full', dot)} />
+          {title}
+          <span className="rounded-full bg-muted px-1.5 py-px text-[10px] tabular-nums">{people.length}</span>
+        </h3>
+        <span className="text-[11px] text-muted-foreground/80">{hint}</span>
+      </div>
+      <ul className="-mx-2 space-y-0.5">
+        {people.map((r) => {
+          const peerMuted = mutedPeers.has(r.id);
+          const isFollowing = following === r.id;
+          return (
+            <li
+              key={r.id}
+              className={cn(
+                'group flex items-center gap-3 rounded-xl px-2 py-2 transition-colors hover:bg-accent/70',
+                isFollowing && 'bg-amber-500/10 hover:bg-amber-500/15',
+                !r.connected && 'opacity-70 hover:opacity-100',
+              )}
+            >
+              <PersonAvatar person={r} />
+              <div className="min-w-0 flex-1">
+                <p className={cn('truncate text-sm font-medium leading-tight', peerMuted && 'text-muted-foreground line-through')}>
+                  {r.name}
+                </p>
+                <p className="mt-0.5 flex items-center gap-1 truncate text-xs text-muted-foreground">
+                  {isFollowing ? (
+                    <span className="flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                      <Footprints className="size-3" /> Following
+                    </span>
+                  ) : (
+                    <>
+                      <MapPin className="size-3 shrink-0" />
+                      <span className="truncate">{r.zone}</span>
+                    </>
+                  )}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {screenShares?.has(r.id) && onViewScreen && (
+                  <RowAction
+                    active={true}
+                    activeClass="bg-primary/15 text-primary"
+                    label={`View ${r.name}'s screen`}
+                    onClick={() => onViewScreen(r.id)}
+                  >
+                    <Monitor className="size-4" />
+                  </RowAction>
+                )}
+                <RowAction
+                  active={isFollowing}
+                  activeClass="bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                  label={isFollowing ? 'Stop following' : `Follow ${r.name}`}
+                  onClick={() => onFollow(r.id)}
+                >
+                  <Footprints className="size-4" />
+                </RowAction>
+                <RowAction
+                  active={peerMuted}
+                  activeClass="bg-destructive/15 text-destructive"
+                  label={peerMuted ? 'Unmute for yourself' : 'Mute for yourself'}
+                  onClick={() => onMute(r.id)}
+                >
+                  {peerMuted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
+                </RowAction>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function RowAction({
+  active,
+  activeClass,
+  label,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  activeClass: string;
+  label: string;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      aria-pressed={active}
+      className={cn(
+        'grid size-8 place-items-center rounded-lg outline-none transition focus-visible:ring-2 focus-visible:ring-ring',
+        active
+          ? activeClass
+          : 'text-muted-foreground opacity-100 hover:bg-background hover:text-foreground md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100',
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
 
 function Kbd({ children }: { children: React.ReactNode }) {
   return (

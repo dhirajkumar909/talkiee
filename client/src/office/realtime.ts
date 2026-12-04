@@ -1,6 +1,6 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
-import type { MovePayload, MusicState, PresenceState, SignalPayload, StatusPayload } from '../types';
+import type { MovePayload, MusicState, PresenceState, SignalPayload, StatusPayload, ReactionPayload, ChatMessagePayload } from '../types';
 
 export interface OfficeChannelHandlers {
   /** Full roster from presence state (join/leave/position sync). */
@@ -13,6 +13,10 @@ export interface OfficeChannelHandlers {
   onMusic: (state: MusicState) => void;
   /** A peer toggled their own mic-mute / deafen. */
   onStatus: (status: StatusPayload) => void;
+  /** A peer reacted with an emoji. */
+  onReaction?: (reaction: ReactionPayload) => void;
+  /** A peer sent a chat message. */
+  onChat?: (message: ChatMessagePayload) => void;
   /** Another member joined the office. */
   onJoin?: (user: PresenceState) => void;
   /** Another member left the office. */
@@ -123,6 +127,12 @@ export class OfficeChannel {
       })
       .on('broadcast', { event: 'status' }, ({ payload }) => {
         handlers.onStatus(payload as StatusPayload);
+      })
+      .on('broadcast', { event: 'reaction' }, ({ payload }) => {
+        handlers.onReaction?.(payload as ReactionPayload);
+      })
+      .on('broadcast', { event: 'chat' }, ({ payload }) => {
+        handlers.onChat?.(payload as ChatMessagePayload);
       });
   }
 
@@ -164,9 +174,9 @@ export class OfficeChannel {
     await this.channel.send({ type: 'broadcast', event: 'music', payload: state });
   }
 
-  /** Broadcast our own mic-mute / deafen state (stored so late joiners get it). */
-  sendStatus(muted: boolean, deafened: boolean) {
-    this.status = { userId: this.me.userId, muted, deafened };
+  /** Broadcast our own mic-mute / deafen / dnd state (stored so late joiners get it). */
+  sendStatus(muted: boolean, deafened: boolean, dnd: boolean) {
+    this.status = { userId: this.me.userId, muted, deafened, dnd };
     void this.rawSendStatus(this.status);
   }
 
@@ -180,6 +190,22 @@ export class OfficeChannel {
       type: 'broadcast',
       event: 'signal',
       payload: { to, from: this.me.userId, data } satisfies SignalPayload,
+    });
+  }
+
+  sendReaction(emoji: string) {
+    void this.channel.send({
+      type: 'broadcast',
+      event: 'reaction',
+      payload: { userId: this.me.userId, emoji, timestamp: Date.now() } satisfies ReactionPayload,
+    });
+  }
+
+  sendChat(text: string, name: string) {
+    void this.channel.send({
+      type: 'broadcast',
+      event: 'chat',
+      payload: { userId: this.me.userId, name, text, timestamp: Date.now() } satisfies ChatMessagePayload,
     });
   }
 
