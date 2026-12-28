@@ -106,3 +106,30 @@ export function notifyMemberLeave(name: string, officeName?: string) {
     tag: `leave-${name}-${Date.now()}`,
   });
 }
+
+/**
+ * Displays a toast with one action (e.g. "Go to them") and, if asked, a desktop
+ * notification. `id` replaces an earlier request with the same id.
+ */
+export function notifyRequest(opts: {
+  id: string;
+  title: string;
+  icon: string;
+  actionLabel: string;
+  onAction: () => void;
+  desktop: boolean;
+  officeName?: string;
+}) {
+  toast(opts.title, {
+    id: opts.id,
+    icon: opts.icon,
+    duration: 10_000,
+    action: { label: opts.actionLabel, onClick: opts.onAction },
+  });
+  if (opts.desktop) {
+    showDesktopNotification(opts.officeName ? `${opts.officeName} • Talkiee` : 'Talkiee', {
+      body: opts.title,
+      tag: `${opts.id}-${Date.now()}`,
+    });
+  }
+}

@@ -1,4 +1,4 @@
-import { playFootstep, resumeAudioContext } from '../office/sfx';
+import { playChime, playFootstep, resumeAudioContext } from '../office/sfx';
 import { RemoteTrack } from 'livekit-client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -11,6 +11,7 @@ import {
   Headphones,
   HeadphoneOff,
   Footprints,
+  Hand,
   Info,
   ListMusic,
   Mic,
@@ -45,6 +46,7 @@ import {
   requestNotificationPermission,
   notifyMemberJoin,
   notifyMemberLeave,
+  notifyRequest,
 } from '../lib/notifications';
 import { LiveKitVoice } from '../office/voice-livekit';
 import { SpeakerAudio, parseYouTubeId, parseYouTubePlaylistId } from '../office/music';
@@ -101,6 +103,9 @@ type SpeakerMusic = Record<string, MusicState>;
  * "equally close": one is picked at random and kept until that changes.
  */
 const SPEAKER_TIE_DIST = CELL;
+
+/** Show at most one wave per sender in this window (ms). */
+const WAVE_COOLDOWN_MS = 5_000;
 
 const musicKey = (officeId: string) => `talkiee:music:v2:${officeId}`;
 
@@ -277,6 +282,8 @@ export function OfficeRoom() {
   const deafenedRef = useRef(false);
   const dndRef = useRef(false);
   const reactionsRef = useRef<ReactionPayload[]>([]);
+  /** When each person's last wave was shown. */
+  const lastWaveRef = useRef<Map<string, number>>(new Map());
   /** Speakers currently playing (read by the render loop for pulses). */
   const playingSpeakersRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -537,8 +544,23 @@ export function OfficeRoom() {
           p.y = y;
         }
       },
-      // WebRTC signaling is handled by LiveKit now; this stays a no-op.
-      onSignal: () => {},
+      onSignal: (from, data) => {
+        if ((data as { type?: unknown } | null)?.type !== 'wave') return;
+        if (dndRef.current || !playersRef.current.has(from)) return;
+        const now = Date.now();
+        if (now - (lastWaveRef.current.get(from) ?? 0) < WAVE_COOLDOWN_MS) return;
+        lastWaveRef.current.set(from, now);
+        playChime();
+        notifyRequest({
+          id: `wave-${from}`,
+          title: `${namesRef.current.get(from) ?? 'Someone'} waved at you`,
+          icon: '👋',
+          actionLabel: 'Go to them',
+          onAction: () => setFollowing(from),
+          desktop: notificationsEnabledRef.current,
+          officeName: officeRef.current?.name,
+        });
+      },
       onMusic: (state) => {
         musicReceivedRef.current.add(state.speakerId);
         applyMusic(state);
@@ -625,6 +647,15 @@ export function OfficeRoom() {
       return next;
     });
   }, []);
+
+  const waveAt = (person: RosterPerson) => {
+    if (person.dnd) {
+      toast.info(`${person.name} is in Do Not Disturb`);
+      return;
+    }
+    channelRef.current?.sendSignal(person.id, { type: 'wave' });
+    toast(`You waved at ${person.name}`, { icon: '👋' });
+  };
 
   // Wire up a speaker's player on first use (each speaker has its own channel).
   function playerFor(speakerId: string): SpeakerAudio {
@@ -1701,7 +1732,7 @@ export function OfficeRoom() {
                     </li>
                     <li className="flex gap-2.5">
                       <Users className="mt-0.5 size-4 shrink-0 text-foreground" />
-                      <span>Tap an avatar to follow them. Use the buttons next to a name to follow or mute someone just for you.</span>
+                      <span>Tap an avatar to follow them. Use the buttons next to a name to wave, follow, or mute someone just for you.</span>
                     </li>
                     <li className="flex gap-2.5">
                       <Music className="mt-0.5 size-4 shrink-0 text-foreground" />
@@ -1853,6 +1884,7 @@ export function OfficeRoom() {
                   following={following}
                   mutedPeers={mutedPeers}
                   onFollow={(id) => setFollowing((cur) => (cur === id ? null : id))}
+                  onWave={waveAt}
                   onMute={togglePeerMute}
                   screenShares={remoteScreenShares}
                   onViewScreen={(id) => setViewingScreenShare(id)}
@@ -1865,6 +1897,7 @@ export function OfficeRoom() {
                   following={following}
                   mutedPeers={mutedPeers}
                   onFollow={(id) => setFollowing((cur) => (cur === id ? null : id))}
+                  onWave={waveAt}
                   onMute={togglePeerMute}
                   screenShares={remoteScreenShares}
                   onViewScreen={(id) => setViewingScreenShare(id)}
@@ -2001,6 +2034,7 @@ function PeopleGroup({
   following,
   mutedPeers,
   onFollow,
+  onWave,
   onMute,
   screenShares,
   onViewScreen,
@@ -2012,6 +2046,7 @@ function PeopleGroup({
   following: string | null;
   mutedPeers: Set<string>;
   onFollow: (id: string) => void;
+  onWave: (person: RosterPerson) => void;
   onMute: (id: string) => void;
   screenShares?: Map<string, RemoteTrack>;
   onViewScreen?: (id: string) => void;
@@ -2069,6 +2104,9 @@ function PeopleGroup({
                     <Monitor className="size-4" />
                   </RowAction>
                 )}
+                <RowAction active={false} activeClass="" label={`Wave at ${r.name}`} onClick={() => onWave(r)}>
+                  <Hand className="size-4" />
+                </RowAction>
                 <RowAction
                   active={isFollowing}
                   activeClass="bg-amber-500/15 text-amber-600 dark:text-amber-400"
