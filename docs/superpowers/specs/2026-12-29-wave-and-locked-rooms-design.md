@@ -63,7 +63,9 @@ The goal of confidentiality is the user's decision. Choosing 3 over 2 is the aut
 - The SDK (2.23.0) resends these permissions after a reconnect. They apply to all of a participant's tracks, including screen shares started later.
 - Lock, unlock, knock and admit messages use LiveKit data messages, not Supabase broadcast. LiveKit supplies the sender's identity from the server-issued token. Supabase broadcast payloads carry a self-declared `userId`, which could be forged.
 - For a locked room, clients accept unlock and admit messages only from identities on its list. The sender is taken from LiveKit, never from the message body.
-- The initial lock is accepted only from someone the client sees inside that room. If two people lock at once, the lower identity wins.
+- Positions never decide whether a lock is accepted, because they can be forged. When people report conflicting lists, only those on both lists stay. Someone outside who hears conflicting lists cannot be let in.
+- Each person inside announces who may receive their audio. The room shows "locked" only when everyone listed has confirmed a list no wider than the one shown. Until then it shows "Not private yet" and names who is missing.
+- Names in the lock list and in knocks come from the member table and include the username, because presence names can be forged.
 - People inside resend lock state to anyone who joins the office.
 - Positions come from Supabase and can be forged. A position alone never adds anyone to a locked room's list; a pass is required. At lock time the visible list of names is the safeguard.
 - When leaving, protection is removed only after the client is outside the room.
