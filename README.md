@@ -139,6 +139,19 @@ toward each other with **WASD** — audio connects as you get close.
 > `https://…` URL. The Vite dev server already allows common tunnel hosts, and
 > mobile gets an on-screen joystick for movement.
 
+## Deploy (Hostinger or any Apache-style host)
+
+The build is static files, so no Node.js is needed on the server. Supabase and
+LiveKit must already be set up as above. Use Node 20 or newer to build.
+
+1. Fill in `client/.env`; its values are baked in at build time and are public.
+2. Run `npm run build`.
+3. Upload the **contents** of `client/dist`, including the hidden `.htaccess`,
+   to the site's `public_html`. Use a domain or subdomain root, not a subfolder.
+4. Turn on SSL and **Force HTTPS**; browsers block the microphone without it.
+5. In Supabase → **Authentication → URL Configuration**, set **Site URL** to the
+   site's `https://` address so confirmation emails link to it.
+
 ## Project layout
 
 ```
