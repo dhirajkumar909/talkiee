@@ -99,7 +99,11 @@ check('last member leaving or disconnecting removes the lock', () => {
   assert.deepEqual(members(removeMember(locked, 'a')), ['b']);
 });
 
-check('sync and knock never change state', () => {
+check('sync from someone on the list drops them: they reconnected', () => {
+  assert.deepEqual(members(apply(locked, 'b', { t: 'sync' })), ['a']);
+});
+
+check('sync and knock from an outsider never change state', () => {
   assert.equal(apply(locked, 'x', { t: 'sync' }), locked);
   assert.equal(apply(locked, 'x', { t: 'knock', roomId: 'r1' }), locked);
 });

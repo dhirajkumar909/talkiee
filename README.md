@@ -28,6 +28,12 @@ connects by proximity and fades with distance, like a real room.
   **YouTube video / playlist** link — synced across everyone in the office.
 - **Follow a user** — click someone's avatar to auto-walk after them (pathfinds
   around walls, catches up if they dash off); click again or move to stop.
+- **Wave** — get a teammate's attention from the people list; they can jump
+  straight to you. Do Not Disturb silences it.
+- **Locked rooms** — anyone in a meeting room or phone booth can lock it. Others
+  must knock, and LiveKit stops sending the room's voice and screen shares to
+  anyone not let in. Chat stays office-wide, *unlocked* rooms are isolated only
+  in the browser, and whoever controls the LiveKit project is trusted.
 - **Personal mixing** — mute any individual person's voice or any speaker *just
   for yourself*; mute / deafen your own audio.
 - **Invites** — invite any user by username; they accept/decline from their

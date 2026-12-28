@@ -1,5 +1,8 @@
 import { Room, RoomEvent, RemoteTrack, Track } from 'livekit-client';
 import { HEARING_RANGE, FULL_VOLUME_RANGE, volumeForDistance } from './layout';
+import { parseLockMessage, type LockMessage } from './roomLock';
+
+const LOCK_TOPIC = 'room-lock';
 
 /**
  * Proximity audio on top of a LiveKit SFU. Each client publishes its mic once;
@@ -13,6 +16,7 @@ export class LiveKitVoice {
   private muted = true;
   private deafened = false;
   private connected = false;
+  private destroyed = false;
   /** Peers this user has muted just for themselves (by userId / identity). */
   private mutedPeers = new Set<string>();
   // Per-office proximity radii (pixels); default to the global constants.
@@ -27,6 +31,12 @@ export class LiveKitVoice {
   
   onScreenShareSubscribed?: (identity: string, track: RemoteTrack) => void;
   onScreenShareUnsubscribed?: (identity: string) => void;
+
+  /** `from` is the identity LiveKit stamped on the message, so it can't be forged. */
+  onLockMessage?: (from: string, msg: LockMessage) => void;
+  onPeerGone?: (userId: string) => void;
+  /** 'lost' = we dropped out of the room, so peers no longer count us as present. */
+  onConnectionChange?: (state: 'connected' | 'lost') => void;
 
   constructor() {
     this.room = new Room({ adaptiveStream: false, dynacast: false });
@@ -53,7 +63,17 @@ export class LiveKitVoice {
         this.removeAudioEl(p.identity);
         this.onScreenShareUnsubscribed?.(p.identity);
         this.emitAudible();
+        this.onPeerGone?.(p.identity);
       })
+      .on(RoomEvent.DataReceived, (data, p, _kind, topic, _encryption, identity) => {
+        const from = p?.identity ?? identity;
+        if (topic !== LOCK_TOPIC || !from) return;
+        const msg = parseLockMessage(data);
+        if (msg) this.onLockMessage?.(from, msg);
+      })
+      .on(RoomEvent.Reconnecting, () => this.emitConnection('lost'))
+      .on(RoomEvent.Disconnected, () => this.emitConnection('lost'))
+      .on(RoomEvent.Reconnected, () => this.emitConnection('connected'))
       .on(RoomEvent.AudioPlaybackStatusChanged, () => {
         this.onAudioBlocked?.(!this.room.canPlaybackAudio);
       });
@@ -94,6 +114,7 @@ export class LiveKitVoice {
     // autoSubscribe:false — proximity decides what we actually pull.
     await this.room.connect(url, token, { autoSubscribe: false });
     this.connected = true;
+    this.emitConnection('connected');
     // Best-effort: may be blocked until a user gesture (handled by resumeAudio).
     void this.room.startAudio().catch(() => {});
   }
@@ -189,6 +210,39 @@ export class LiveKitVoice {
     }
   }
 
+  private emitConnection(state: 'connected' | 'lost') {
+    if (!this.destroyed) this.onConnectionChange?.(state);
+  }
+
+  /** Whether this person is in the voice room (required to be on a lock's list). */
+  hasPeer(userId: string) {
+    return this.room.remoteParticipants.has(userId);
+  }
+
+  async sendLock(msg: LockMessage, to?: string[]) {
+    if (!this.connected) return;
+    try {
+      await this.room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(msg)), {
+        reliable: true,
+        topic: LOCK_TOPIC,
+        destinationIdentities: to,
+      });
+    } catch (err) {
+      console.warn('Could not send room lock message:', err);
+    }
+  }
+
+  /**
+   * Restrict who may receive our mic and screen share (null = everyone). The
+   * LiveKit server enforces this, so a modified client can't get around it.
+   */
+  allowOnly(ids: string[] | null) {
+    this.room.localParticipant.setTrackSubscriptionPermissions(
+      ids === null,
+      (ids ?? []).map((participantIdentity) => ({ participantIdentity, allowAll: true })),
+    );
+  }
+
   private volumeForDistance(dist: number) {
     return volumeForDistance(dist, this.fullRange, this.hearingRange);
   }
@@ -207,6 +261,7 @@ export class LiveKitVoice {
   }
 
   async destroy() {
+    this.destroyed = true;
     this.connected = false;
     for (const id of [...this.audioEls.keys()]) this.removeAudioEl(id);
     await this.room.disconnect();

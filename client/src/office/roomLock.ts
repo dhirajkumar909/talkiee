@@ -16,6 +16,7 @@ const MAX_MEMBERS = 200;
 const MAX_ID_LENGTH = 100;
 
 export type LockMessage =
+  /** "Tell me about current locks": only sent by someone who has no place in one. */
   | { t: 'sync' }
   | { t: 'lock'; roomId: string; members: string[] }
   /** `passes` maps a user id to the milliseconds left on their pass. */
@@ -95,7 +96,9 @@ export function applyLockMessage(
   msg: LockMessage,
   { now, senderRoomId }: { now: number; senderRoomId: string | null },
 ): Locks {
-  if (msg.t === 'sync' || msg.t === 'knock') return locks;
+  if (msg.t === 'knock') return locks;
+  // Someone still listed who asks for state has reconnected and lost their place.
+  if (msg.t === 'sync') return removeMember(locks, from);
   const { roomId } = msg;
   const lock = locks.get(roomId);
 

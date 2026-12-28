@@ -35,6 +35,29 @@ export function highlightRoom(ctx: CanvasRenderingContext2D, room: LayoutItem) {
   ctx.restore();
 }
 
+/** Mark every locked room, so people see it before walking up to it. */
+export function drawRoomLocks(ctx: CanvasRenderingContext2D, layout: OfficeLayout, lockedIds: ReadonlySet<string>) {
+  if (lockedIds.size === 0) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(245,158,11,0.9)';
+  ctx.fillStyle = 'rgba(245,158,11,0.95)';
+  ctx.lineWidth = 2.5;
+  ctx.font = '600 12px Inter, system-ui';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'bottom';
+  for (const room of layout.items) {
+    if (!lockedIds.has(room.id)) continue;
+    const x = room.x * CELL;
+    const y = room.y * CELL;
+    const w = room.w * CELL;
+    const h = room.h * CELL;
+    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, 10);
+    ctx.stroke();
+    ctx.fillText('🔒 locked', x + 10, y + h - 10);
+  }
+  ctx.restore();
+}
+
 export interface DrawOptions {
   grid?: boolean;
   selectedId?: string | null;

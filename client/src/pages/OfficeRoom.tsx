@@ -50,6 +50,15 @@ import {
 } from '../lib/notifications';
 import { LiveKitVoice } from '../office/voice-livekit';
 import { SpeakerAudio, parseYouTubeId, parseYouTubePlaylistId } from '../office/music';
+import {
+  applyLockMessage,
+  blockedRooms,
+  lockOf,
+  removeMember,
+  stateMessage,
+  type LockMessage,
+  type Locks,
+} from '../office/roomLock';
 import { searchSong } from '../office/search';
 import { STATIONS } from '../office/stations';
 import {
@@ -58,12 +67,14 @@ import {
   drawSpeakerPulses,
   highlightRoom,
   drawReactions,
+  drawRoomLocks,
 } from '../office/render';
 import {
   AVATAR_RADIUS,
   CELL,
   MOVE_SPEED_PX,
   audioDistance,
+  blockedRoomNear,
   findPath,
   lineBlockedBySolids,
   resolveMove,
@@ -72,6 +83,7 @@ import {
   speakerAt,
   speakerDistance,
   speakerProximity,
+  spawnIsInside,
   voiceRanges,
   zoneLabelAt,
 } from '../office/layout';
@@ -80,6 +92,7 @@ import { Avatar } from '../components/ui/avatar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import { Joystick } from '../components/Joystick';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { RoomLockBar } from '../components/RoomLockBar';
 import { InviteDialog } from '../components/InviteDialog';
 import { cn } from '../lib/utils';
 
@@ -106,6 +119,14 @@ const SPEAKER_TIE_DIST = CELL;
 
 /** Show at most one wave per sender in this window (ms). */
 const WAVE_COOLDOWN_MS = 5_000;
+
+/** One knock per person in this window (ms). */
+const KNOCK_COOLDOWN_MS = 10_000;
+/** Someone listed in a locked room but seen outside it this long (ms) is dropped. */
+const LOCK_ABSENT_MS = 3_000;
+/** How often and how many times to retry a lock whose sender still looks outside. */
+const LOCK_RETRY_MS = 500;
+const LOCK_RETRIES = 4;
 
 const musicKey = (officeId: string) => `talkiee:music:v2:${officeId}`;
 
@@ -282,6 +303,19 @@ export function OfficeRoom() {
   const deafenedRef = useRef(false);
   const dndRef = useRef(false);
   const reactionsRef = useRef<ReactionPayload[]>([]);
+  const [voiceConnected, setVoiceConnected] = useState(false);
+  const [locks, setLocks] = useState<Locks>(new Map());
+  /** Mirrors `locks` for the loops; change it only through commitLocks. */
+  const locksRef = useRef<Locks>(new Map());
+  /** Who may currently receive our audio, as a comparable key (null = everyone). */
+  const allowedKeyRef = useRef<string | null>(null);
+  /** When each listed person was first seen outside their locked room. */
+  const absentSinceRef = useRef<Map<string, number>>(new Map());
+  const lastKnockRef = useRef<Map<string, number>>(new Map());
+  const lastSentPosRef = useRef<{ x: number; y: number } | null>(null);
+  /** The lockable room we're in, or the locked one we're standing next to. */
+  const [lockTarget, setLockTarget] = useState<{ roomId: string; inside: boolean } | null>(null);
+  const [knockedRoom, setKnockedRoom] = useState<string | null>(null);
   /** When each person's last wave was shown. */
   const lastWaveRef = useRef<Map<string, number>>(new Map());
   /** Speakers currently playing (read by the render loop for pulses). */
@@ -483,6 +517,26 @@ export function OfficeRoom() {
       });
       setViewingScreenShare((prev) => (prev === identity ? null : prev));
     };
+    voice.onLockMessage = (from, msg) => receiveLock(from, msg);
+    voice.onPeerGone = (userId) => commitLocks(removeMember(locksRef.current, userId));
+    voice.onConnectionChange = (state) => {
+      setVoiceConnected(state === 'connected');
+      if (state === 'connected') {
+        // Repeat: right after a reconnect the first message can get lost.
+        // Never while listed: peers take a sync to mean we lost our place.
+        const sync = () => {
+          if (!lockOf(locksRef.current, me.userId)) void voice.sendLock({ t: 'sync' });
+        };
+        for (const delay of [0, 3000]) window.setTimeout(sync, delay);
+        return;
+      }
+      // Step out of the room before lifting the audio restriction.
+      if (lockOf(locksRef.current, me.userId)) {
+        moveToSpawn();
+        toast.error('Voice dropped, so you left the locked room. Knock to go back in.');
+      }
+      commitLocks(new Map());
+    };
     const vr = voiceRanges(office.layout);
     voice.setRanges(vr.hearing, vr.full);
     voiceRef.current = voice;
@@ -608,6 +662,12 @@ export function OfficeRoom() {
       playersRef.current.clear();
       connectedRef.current.clear();
       namesRef.current.clear();
+      locksRef.current = new Map();
+      setLocks(locksRef.current);
+      allowedKeyRef.current = null;
+      absentSinceRef.current.clear();
+      lastSentPosRef.current = null;
+      setVoiceConnected(false);
     };
     // Only (re)run when readiness flips — never on object-identity churn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -647,6 +707,132 @@ export function OfficeRoom() {
       return next;
     });
   }, []);
+
+  const roomOf = (userId: string) => {
+    const layout = officeRef.current?.layout;
+    const p = playersRef.current.get(userId);
+    return layout && p ? roomAt(layout, p.x, p.y) : null;
+  };
+  const roomName = (roomId: string) =>
+    officeRef.current?.layout.items.find((it) => it.id === roomId)?.label || 'Meeting Room';
+
+  // The only way lock state changes: keeps the audio restriction in step with it.
+  function commitLocks(next: Locks) {
+    if (next === locksRef.current || !profile) return;
+    locksRef.current = next;
+    setLocks(next);
+    const mine = lockOf(next, profile.id);
+    const allowed = mine ? [...mine.members].filter((uid) => uid !== profile.id).sort() : null;
+    const key = allowed && allowed.join(',');
+    if (key === allowedKeyRef.current) return;
+    allowedKeyRef.current = key;
+    voiceRef.current?.allowOnly(allowed);
+  }
+
+  // Apply a lock message as ourselves and, if the rules accept it, tell everyone.
+  function dispatchLock(msg: LockMessage) {
+    if (!profile) return;
+    const next = applyLockMessage(locksRef.current, profile.id, msg, {
+      now: Date.now(),
+      senderRoomId: roomOf(profile.id)?.id ?? null,
+    });
+    if (next === locksRef.current) return;
+    commitLocks(next);
+    void voiceRef.current?.sendLock(msg);
+  }
+
+  function receiveLock(from: string, msg: LockMessage, retriesLeft = LOCK_RETRIES) {
+    if (!profile) return;
+    const now = Date.now();
+    const senderRoomId = roomOf(from)?.id ?? null;
+    // Positions travel separately and can arrive after the lock itself.
+    if (msg.t === 'lock' && senderRoomId !== msg.roomId) {
+      if (retriesLeft > 0) window.setTimeout(() => receiveLock(from, msg, retriesLeft - 1), LOCK_RETRY_MS);
+      return;
+    }
+    const before = locksRef.current;
+    commitLocks(applyLockMessage(before, from, msg, { now, senderRoomId }));
+
+    if (msg.t === 'sync') {
+      const mine = lockOf(locksRef.current, profile.id);
+      if (mine) void voiceRef.current?.sendLock(stateMessage(mine, now), [from]);
+    } else if (msg.t === 'admit' && msg.userId === profile.id && locksRef.current !== before) {
+      toast.success(`You can go into ${roomName(msg.roomId)}`);
+    } else if (msg.t === 'knock') {
+      const lock = locksRef.current.get(msg.roomId);
+      if (!lock?.members.has(profile.id) || lock.members.has(from)) return;
+      if (now - (lastKnockRef.current.get(from) ?? 0) < KNOCK_COOLDOWN_MS) return;
+      lastKnockRef.current.set(from, now);
+      playChime();
+      notifyRequest({
+        id: `knock-${from}`,
+        title: `${namesRef.current.get(from) ?? 'Someone'} is knocking`,
+        icon: '✊',
+        actionLabel: 'Let in',
+        onAction: () => dispatchLock({ t: 'admit', roomId: msg.roomId, userId: from }),
+        desktop: notificationsEnabledRef.current,
+        officeName: officeRef.current?.name,
+      });
+    }
+  }
+
+  function moveToSpawn() {
+    const layout = officeRef.current?.layout;
+    const mine = profile && playersRef.current.get(profile.id);
+    if (!layout || !mine) return;
+    Object.assign(mine, spawnPoint(layout));
+    followingRef.current = null;
+    setFollowing(null);
+    channelRef.current?.sendMove(mine.x, mine.y);
+  }
+
+  // Keep the lock lists in step with where people actually are.
+  function reconcileLocks() {
+    if (!profile) return;
+    const here = roomOf(profile.id);
+    const mine = lockOf(locksRef.current, profile.id);
+    if (mine && mine.roomId !== here?.id) dispatchLock({ t: 'leave', roomId: mine.roomId });
+
+    if (here && locksRef.current.has(here.id) && !locksRef.current.get(here.id)?.members.has(profile.id)) {
+      if (blockedRooms(locksRef.current, profile.id, Date.now()).has(here.id)) {
+        moveToSpawn();
+        toast.info(`${roomName(here.id)} is locked`);
+      } else {
+        dispatchLock({ t: 'enter', roomId: here.id });
+      }
+    }
+
+    // Catches a client that walks out without saying so.
+    const now = Date.now();
+    const absent = absentSinceRef.current;
+    const listed = new Set<string>();
+    for (const lock of [...locksRef.current.values()]) {
+      for (const uid of lock.members) {
+        if (uid === profile.id) continue;
+        listed.add(uid);
+        if (roomOf(uid)?.id === lock.roomId) absent.delete(uid);
+        else if (!absent.has(uid)) absent.set(uid, now);
+        else if (now - absent.get(uid)! >= LOCK_ABSENT_MS) commitLocks(removeMember(locksRef.current, uid));
+      }
+    }
+    for (const uid of [...absent.keys()]) if (!listed.has(uid)) absent.delete(uid);
+  }
+
+  const lockRoom = (roomId: string) => {
+    if (!profile) return;
+    const members = [...playersRef.current.keys()].filter(
+      (uid) => roomOf(uid)?.id === roomId && (uid === profile.id || voiceRef.current?.hasPeer(uid)),
+    );
+    dispatchLock({ t: 'lock', roomId, members });
+  };
+
+  const knock = (roomId: string) => {
+    const lock = locksRef.current.get(roomId);
+    if (!lock) return;
+    void voiceRef.current?.sendLock({ t: 'knock', roomId }, [...lock.members]);
+    setKnockedRoom(roomId);
+    window.setTimeout(() => setKnockedRoom((cur) => (cur === roomId ? null : cur)), KNOCK_COOLDOWN_MS);
+  };
 
   const waveAt = (person: RosterPerson) => {
     if (person.dnd) {
@@ -895,6 +1081,14 @@ export function OfficeRoom() {
       const me = playersRef.current.get(profile.id);
       if (!me || !layout) return;
 
+      // Movement broadcasts are throttled, so the last step may be unsent.
+      const sent = lastSentPosRef.current;
+      if (sent?.x !== me.x || sent.y !== me.y) {
+        channelRef.current?.sendMove(me.x, me.y);
+        lastSentPosRef.current = { x: me.x, y: me.y };
+      }
+      reconcileLocks();
+
       const distances = new Map<string, number>();
       for (const [uid, p] of playersRef.current) {
         if (uid === profile.id) continue;
@@ -948,6 +1142,13 @@ export function OfficeRoom() {
 
       const myRoom = roomAt(layout, me.x, me.y);
       setInRoom(myRoom ? myRoom.label ?? 'Meeting Room' : null);
+      const target =
+        myRoom ?? blockedRoomNear(layout, me.x, me.y, blockedRooms(locksRef.current, profile.id, Date.now()));
+      setLockTarget((prev) =>
+        prev?.roomId === target?.id && prev?.inside === (target ? target === myRoom : undefined)
+          ? prev
+          : target && { roomId: target.id, inside: target === myRoom },
+      );
 
       const connected = connectedRef.current;
       setRoster(
@@ -982,6 +1183,7 @@ export function OfficeRoom() {
       const me = playersRef.current.get(profile.id);
       if (me && layout) {
         const k = keysRef.current;
+        const blocked = blockedRooms(locksRef.current, profile.id, Date.now());
         let dx = 0;
         let dy = 0;
         if (k.has('arrowup') || k.has('w')) dy -= 1;
@@ -1009,11 +1211,11 @@ export function OfficeRoom() {
             const d = Math.hypot(target.x - me.x, target.y - me.y);
             if (d > FOLLOW_GAP) {
               let aim = target as { x: number; y: number };
-              if (lineBlockedBySolids(layout, me, target)) {
+              if (lineBlockedBySolids(layout, me, target, blocked)) {
                 // Obstacle between us — walk the BFS path around it.
                 const now = performance.now();
                 if (now - lastPathAt.current > 200 || pathRef.current.length === 0) {
-                  pathRef.current = findPath(layout, me, target) ?? [];
+                  pathRef.current = findPath(layout, me, target, blocked) ?? [];
                   lastPathAt.current = now;
                 }
                 const path = pathRef.current;
@@ -1044,7 +1246,7 @@ export function OfficeRoom() {
             x: me.x + (dx / len) * speed,
             y: me.y + (dy / len) * speed,
           };
-          const next = resolveMove(layout, me, target);
+          const next = resolveMove(layout, me, target, blocked);
           
           const moved = Math.hypot(next.x - me.x, next.y - me.y);
           if (moved > 0.1) {
@@ -1107,6 +1309,7 @@ export function OfficeRoom() {
         drawSpeakerPulses(ctx, layout, performance.now(), mutedSpeakersRef.current, playingSpeakersRef.current);
         const myRoom = roomAt(layout, me.x, me.y);
         if (myRoom) highlightRoom(ctx, myRoom);
+        drawRoomLocks(ctx, layout, new Set(locksRef.current.keys()));
         drawAvatars(
           ctx,
           playersRef.current,
@@ -1146,6 +1349,7 @@ export function OfficeRoom() {
   const others = roster.filter((r) => r.id !== profile?.id);
   const earshot = others.filter((r) => r.connected);
   const away = others.filter((r) => !r.connected);
+  const targetLock = lockTarget ? locks.get(lockTarget.roomId) : undefined;
   const talking = roster.filter((r) => !r.muted && !r.deafened).length;
 
   return (
@@ -1348,6 +1552,27 @@ export function OfficeRoom() {
             }}
             className="max-h-full max-w-full rounded-xl border shadow-sm"
           />
+
+          {lockTarget && (lockTarget.inside || targetLock) && (
+            <RoomLockBar
+              mode={!lockTarget.inside ? 'outside' : targetLock ? 'locked' : 'unlocked'}
+              roomName={roomName(lockTarget.roomId)}
+              memberNames={[...(targetLock?.members ?? [])].map((uid) =>
+                uid === profile?.id ? 'You' : namesRef.current.get(uid) ?? 'Someone',
+              )}
+              disabledReason={
+                !voiceConnected
+                  ? 'Voice is not connected'
+                  : spawnIsInside(office.layout, lockTarget.roomId)
+                  ? 'The spawn point is in this room'
+                  : null
+              }
+              knockWaiting={knockedRoom === lockTarget.roomId}
+              onLock={() => lockRoom(lockTarget.roomId)}
+              onUnlock={() => dispatchLock({ t: 'unlock', roomId: lockTarget.roomId })}
+              onKnock={() => knock(lockTarget.roomId)}
+            />
+          )}
 
           {/* Touch controls (mobile only) */}
           <Joystick
