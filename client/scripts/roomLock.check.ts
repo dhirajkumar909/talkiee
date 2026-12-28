@@ -4,6 +4,10 @@ import {
   applyLockMessage, blockedRooms, lockOf, parseLockMessage, removeMember, stateMessage,
   type LockMessage, type Locks,
 } from '../src/office/roomLock';
+import {
+  blockedRoomNear, findPath, lineBlockedBySolids, resolveMove, roomAt, spawnIsInside,
+} from '../src/office/layout';
+import type { LayoutItem, OfficeLayout } from '../src/types';
 
 const check = (name: string, fn: () => void) => {
   try {
@@ -111,6 +115,45 @@ check('malformed messages parse to null', () => {
   assert.deepEqual(parse(JSON.stringify(lock('a'))), lock('a'));
   const clamped = parse(JSON.stringify({ t: 'state', roomId: 'r1', by: 'a', members: ['a'], passes: { x: 9e9 } }));
   assert.equal(clamped?.t === 'state' && clamped.passes.x, 60_000);
+});
+
+// One 3x3 room (160..280 px) in the middle of a 10x10 floor, without walls.
+const room: LayoutItem = { id: 'r1', type: 'meeting', x: 4, y: 4, w: 3, h: 3 };
+const floor = (...extra: LayoutItem[]): OfficeLayout => ({ width: 10, height: 10, items: [room, ...extra] });
+const layout = floor();
+const r1 = new Set(['r1']);
+
+check('cannot step into a blocked room', () => {
+  assert.equal(resolveMove(layout, { x: 158, y: 220 }, { x: 162, y: 220 }, r1).x, 158);
+  assert.equal(resolveMove(layout, { x: 158, y: 220 }, { x: 162, y: 220 }).x, 162);
+});
+
+check('someone touching the edge can walk away and along it', () => {
+  assert.equal(resolveMove(layout, { x: 158, y: 220 }, { x: 154, y: 220 }, r1).x, 154);
+  assert.equal(resolveMove(layout, { x: 158, y: 220 }, { x: 158, y: 224 }, r1).y, 224);
+});
+
+check('path goes around a blocked room', () => {
+  const path = findPath(layout, { x: 60, y: 220 }, { x: 380, y: 220 }, r1);
+  assert.ok(path && path.length > 0);
+  assert.ok(path.every((p) => roomAt(layout, p.x, p.y)?.id !== 'r1'));
+});
+
+check('line through a blocked room is blocked', () => {
+  assert.equal(lineBlockedBySolids(layout, { x: 60, y: 220 }, { x: 380, y: 220 }, r1), true);
+  assert.equal(lineBlockedBySolids(layout, { x: 60, y: 220 }, { x: 380, y: 220 }), false);
+});
+
+check('blockedRoomNear', () => {
+  assert.equal(blockedRoomNear(layout, 125, 220, r1)?.id, 'r1');
+  assert.equal(blockedRoomNear(layout, 115, 220, r1), null);
+  assert.equal(blockedRoomNear(layout, 125, 220, new Set()), null);
+});
+
+check('spawnIsInside', () => {
+  const spawn = (x: number, y: number): LayoutItem => ({ id: 's', type: 'spawn', x, y, w: 1, h: 1 });
+  assert.equal(spawnIsInside(floor(spawn(5, 5)), 'r1'), true);
+  assert.equal(spawnIsInside(floor(spawn(0, 0)), 'r1'), false);
 });
 
 console.log('roomLock: all checks passed');

@@ -642,13 +642,17 @@ export function resolveMove(
   layout: OfficeLayout,
   from: { x: number; y: number },
   to: { x: number; y: number },
+  blockedRooms: ReadonlySet<string> = NO_ROOMS,
 ): { x: number; y: number } {
   const boxes = collisionBoxes(layout);
   const r = AVATAR_RADIUS;
   const maxX = layout.width * CELL;
   const maxY = layout.height * CELL;
 
+  // Rooms block the avatar's centre, not its radius: someone already touching
+  // the edge when a room locks must still be able to walk away.
   const hits = (px: number, py: number) =>
+    inBlockedRoom(layout, px, py, blockedRooms) ||
     boxes.some((s) => {
       const qx = Math.max(s.l, Math.min(px, s.r));
       const qy = Math.max(s.t, Math.min(py, s.b));
@@ -732,6 +736,37 @@ export function roomAt(
   return null;
 }
 
+const NO_ROOMS: ReadonlySet<string> = new Set();
+
+function inBlockedRoom(layout: OfficeLayout, x: number, y: number, blockedRooms: ReadonlySet<string>): boolean {
+  if (blockedRooms.size === 0) return false;
+  const room = roomAt(layout, x, y);
+  return room !== null && blockedRooms.has(room.id);
+}
+
+/** Blocked room whose edge is within one CELL of the point, if any. */
+export function blockedRoomNear(
+  layout: OfficeLayout,
+  x: number,
+  y: number,
+  blockedRooms: ReadonlySet<string>,
+): LayoutItem | null {
+  return (
+    layout.items.find((it) => {
+      if (!blockedRooms.has(it.id)) return false;
+      const dx = Math.max(it.x * CELL - x, 0, x - (it.x + it.w) * CELL);
+      const dy = Math.max(it.y * CELL - y, 0, y - (it.y + it.h) * CELL);
+      return Math.hypot(dx, dy) <= CELL;
+    }) ?? null
+  );
+}
+
+/** True if people joining the office would appear inside this room. */
+export function spawnIsInside(layout: OfficeLayout, roomId: string): boolean {
+  const spawn = spawnPoint(layout);
+  return roomAt(layout, spawn.x, spawn.y)?.id === roomId;
+}
+
 // Cache the set of solid grid cells per layout (stable during a room session).
 let _solidCache: { layout: OfficeLayout; cells: Set<string> } | null = null;
 function solidCells(layout: OfficeLayout): Set<string> {
@@ -751,9 +786,10 @@ export function lineBlockedBySolids(
   layout: OfficeLayout,
   a: { x: number; y: number },
   b: { x: number; y: number },
+  blockedRooms: ReadonlySet<string> = NO_ROOMS,
 ): boolean {
   const cells = solidCells(layout);
-  if (cells.size === 0) return false;
+  if (cells.size === 0 && blockedRooms.size === 0) return false;
   const dist = Math.hypot(a.x - b.x, a.y - b.y);
   const steps = Math.max(2, Math.ceil(dist / (CELL / 4)));
   for (let i = 1; i < steps; i++) {
@@ -762,6 +798,7 @@ export function lineBlockedBySolids(
     const py = a.y + (b.y - a.y) * t;
     if (cells.has(`${Math.floor(px / CELL)},${Math.floor(py / CELL)}`))
       return true;
+    if (inBlockedRoom(layout, px, py, blockedRooms)) return true;
   }
   return false;
 }
@@ -775,12 +812,14 @@ export function findPath(
   layout: OfficeLayout,
   from: { x: number; y: number },
   to: { x: number; y: number },
+  blockedRooms: ReadonlySet<string> = NO_ROOMS,
 ): { x: number; y: number }[] | null {
   const W = layout.width;
   const H = layout.height;
   const cells = solidCells(layout);
   const blocked = (x: number, y: number) =>
-    x < 0 || y < 0 || x >= W || y >= H || cells.has(`${x},${y}`);
+    x < 0 || y < 0 || x >= W || y >= H || cells.has(`${x},${y}`) ||
+    inBlockedRoom(layout, (x + 0.5) * CELL, (y + 0.5) * CELL, blockedRooms);
   const key = (x: number, y: number) => `${x},${y}`;
   const clamp = (v: number, hi: number) => Math.max(0, Math.min(hi, v));
 
