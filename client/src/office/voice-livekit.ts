@@ -1,4 +1,4 @@
-import { Room, RoomEvent, RemoteTrack, Track } from 'livekit-client';
+import { ConnectionState, Room, RoomEvent, RemoteTrack, Track } from 'livekit-client';
 import { HEARING_RANGE, FULL_VOLUME_RANGE, volumeForDistance } from './layout';
 import { parseLockMessage, type LockMessage } from './roomLock';
 
@@ -35,8 +35,11 @@ export class LiveKitVoice {
   /** `from` is the identity LiveKit stamped on the message, so it can't be forged. */
   onLockMessage?: (from: string, msg: LockMessage) => void;
   onPeerGone?: (userId: string) => void;
-  /** 'lost' = we dropped out of the room, so peers no longer count us as present. */
-  onConnectionChange?: (state: 'connected' | 'lost') => void;
+  /**
+   * 'resuming' = the server can't take permission changes for a moment;
+   * 'lost' = we dropped out of the room and lost our place in it.
+   */
+  onConnectionChange?: (state: 'connected' | 'resuming' | 'lost') => void;
 
   constructor() {
     this.room = new Room({ adaptiveStream: false, dynacast: false });
@@ -71,6 +74,7 @@ export class LiveKitVoice {
         const msg = parseLockMessage(data);
         if (msg) this.onLockMessage?.(from, msg);
       })
+      .on(RoomEvent.SignalReconnecting, () => this.emitConnection('resuming'))
       .on(RoomEvent.Reconnecting, () => this.emitConnection('lost'))
       .on(RoomEvent.Disconnected, () => this.emitConnection('lost'))
       .on(RoomEvent.Reconnected, () => this.emitConnection('connected'))
@@ -210,13 +214,18 @@ export class LiveKitVoice {
     }
   }
 
-  private emitConnection(state: 'connected' | 'lost') {
+  private emitConnection(state: 'connected' | 'resuming' | 'lost') {
     if (!this.destroyed) this.onConnectionChange?.(state);
   }
 
   /** Whether this person is in the voice room (required to be on a lock's list). */
   hasPeer(userId: string) {
     return this.room.remoteParticipants.has(userId);
+  }
+
+  /** Whether the server can act on a permission change right now. */
+  get online() {
+    return this.connected && this.room.state === ConnectionState.Connected;
   }
 
   async sendLock(msg: LockMessage, to?: string[]) {

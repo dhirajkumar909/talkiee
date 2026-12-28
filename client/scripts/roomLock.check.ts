@@ -1,7 +1,7 @@
 // Run: npx tsx client/scripts/roomLock.check.ts
 import assert from 'node:assert/strict';
 import {
-  applyLockMessage, blockedRooms, lockOf, parseLockMessage, removeMember, stateMessage,
+  applyLockMessage, blockedRooms, lockOf, parseLockMessage, removeMember, stateMessage, unprotected,
   type LockMessage, type Locks,
 } from '../src/office/roomLock';
 import {
@@ -18,8 +18,9 @@ const check = (name: string, fn: () => void) => {
   }
 };
 const none: Locks = new Map();
-const apply = (locks: Locks, from: string, msg: LockMessage, now = 0, senderRoomId: string | null = 'r1') =>
-  applyLockMessage(locks, from, msg, { now, senderRoomId });
+/** `me` is whose client applies the message; by default a bystander. */
+const apply = (locks: Locks, from: string, msg: LockMessage, now = 0, me = 'bystander', myRoomId: string | null = 'r1') =>
+  applyLockMessage(locks, from, msg, { now, me, myRoomId });
 const lock = (...members: string[]): LockMessage => ({ t: 'lock', roomId: 'r1', members });
 const members = (locks: Locks) => [...(locks.get('r1')?.members ?? [])].sort();
 const admitX: LockMessage = { t: 'admit', roomId: 'r1', userId: 'x' };
@@ -32,8 +33,7 @@ check('a member can lock, and an outsider is blocked', () => {
   assert.equal(blockedRooms(locked, 'a', 0).has('r1'), false);
 });
 
-check('lock from outside the room is rejected', () => {
-  assert.equal(apply(none, 'a', lock('a'), 0, null), none);
+check('a lock must list its sender', () => {
   assert.equal(apply(none, 'x', lock('a')), none);
 });
 
@@ -67,21 +67,69 @@ check('the entrant stops using a pass after 55 s', () => {
   assert.equal(lockOf(apply(admitted, 'x', enter, 59_999), 'x')?.roomId, 'r1');
 });
 
-check('simultaneous locks converge', () => {
+const state = (from: string, m: string[], passes: Record<string, number> = {}): LockMessage =>
+  ({ t: 'state', roomId: 'r1', by: from, members: m, passes });
+
+check('simultaneous locks converge on the people both list', () => {
   const ab = apply(apply(none, 'a', lock('a', 'b')), 'b', lock('a', 'b', 'c'), 100);
   const ba = apply(apply(none, 'b', lock('a', 'b', 'c')), 'a', lock('a', 'b'), 100);
-  assert.equal(ab.get('r1')?.by, 'a');
-  assert.equal(ba.get('r1')?.by, 'a');
-  assert.deepEqual(members(ab), members(ba));
-  assert.equal(apply(apply(none, 'b', lock('a', 'b')), 'a', lock('a'), 2_001).get('r1')?.by, 'b');
+  assert.deepEqual(members(ab), ['a', 'b']);
+  assert.deepEqual(members(ba), ['a', 'b']);
+  assert.equal(ab.get('r1')?.by, ba.get('r1')?.by);
 });
 
 check('a false state never widens a list', () => {
-  const state = (from: string, ...m: string[]): LockMessage => ({ t: 'state', roomId: 'r1', by: from, members: m, passes: {} });
-  const poisoned = apply(none, 'x', state('x', 'x', 'a'));
-  assert.deepEqual(members(apply(poisoned, 'a', state('a', 'a', 'b'))), ['a']);
-  assert.equal(apply(locked, 'x', state('a', 'a', 'b')), locked, 'sender must be on the list it sends');
-  assert.equal(apply(locked, 'x', state('x', 'a', 'x')), locked, 'an outsider cannot evict insiders');
+  const poisoned = apply(none, 'x', state('x', ['x', 'a']));
+  assert.deepEqual(members(apply(poisoned, 'a', state('a', ['a', 'b']))), ['a']);
+  assert.equal(apply(locked, 'x', state('a', ['a', 'b']), 0, 'a'), locked);
+  assert.deepEqual(members(apply(locked, 'x', state('x', ['a', 'x']), 0, 'a')), ['a']);
+});
+
+check('attack: a lock planted on an insider cannot add the attacker to a real lock', () => {
+  assert.equal(apply(none, 'x', state('x', ['x', 'b', 'a']), 0, 'b'), none, 'state may not list me');
+  const planted = apply(none, 'x', lock('x', 'b', 'a'), 0, 'b');
+  assert.deepEqual(members(apply(planted, 'a', lock('a', 'b'), 60_000, 'b')), ['a', 'b']);
+  const plantedWithoutA = apply(none, 'x', lock('x', 'b'), 0, 'b');
+  assert.deepEqual(members(apply(plantedWithoutA, 'a', lock('a', 'b'), 60_000, 'b')), ['b']);
+});
+
+check('attack: a newcomer told two stories cannot be let in by the liar', () => {
+  const n = 'new';
+  const poisoned = apply(none, 'x', state('x', ['x'], { new: 60_000 }), 0, n);
+  assert.equal(blockedRooms(poisoned, n, 0).has('r1'), true, 'state may not give me a pass');
+  for (const disputed of [
+    apply(poisoned, 'a', state('a', ['a', 'b']), 0, n),
+    apply(apply(none, 'a', state('a', ['a', 'b']), 0, n), 'x', state('x', ['x']), 0, n),
+  ]) {
+    const admitted = apply(disputed, 'x', { t: 'admit', roomId: 'r1', userId: n }, 0, n);
+    assert.equal(blockedRooms(admitted, n, 0).has('r1'), true);
+    assert.equal(lockOf(apply(admitted, n, enter, 1, n), n), null);
+  }
+});
+
+check('attack: a lock naming me while I am elsewhere does not list me', () => {
+  const n = 'new';
+  const planted = apply(none, 'x', lock('x', n), 0, n, null);
+  assert.equal(lockOf(planted, n), null);
+  const disputed = apply(planted, 'a', state('a', ['a', 'b']), 0, n, null);
+  const admitted = apply(disputed, 'x', { t: 'admit', roomId: 'r1', userId: n }, 0, n, null);
+  assert.equal(blockedRooms(admitted, n, 0).has('r1'), true);
+});
+
+check('unprotected names everyone whose audience is not confirmed', () => {
+  const l = locked.get('r1')!;
+  const view = (roomId: string, ...m: string[]) => ({ roomId, members: m });
+  assert.deepEqual(unprotected(l, new Map(), 'a'), ['b'], 'silent, e.g. an old tab');
+  assert.deepEqual(unprotected(l, new Map([['b', view('r1', 'a', 'b')]]), 'a'), []);
+  assert.deepEqual(unprotected(l, new Map([['b', view('r1', 'b')]]), 'a'), [], 'narrower is safe');
+  assert.deepEqual(unprotected(l, new Map([['b', view('r1', 'a', 'b', 'x')]]), 'a'), ['b'], 'wider is not');
+  assert.deepEqual(unprotected(l, new Map([['b', view('r2', 'a', 'b')]]), 'a'), ['b']);
+  assert.deepEqual(unprotected(l, new Map([['b', view('r1')]]), 'a'), ['b'], 'empty means no longer restricted');
+});
+
+check('a pass survives a sync, so a network blip does not cancel it', () => {
+  const synced = apply(apply(locked, 'a', admitX), 'x', { t: 'sync' }, 5);
+  assert.equal(lockOf(apply(synced, 'x', enter, 10), 'x')?.roomId, 'r1');
 });
 
 check('a newcomer learns members and passes from state', () => {
@@ -117,6 +165,7 @@ check('malformed messages parse to null', () => {
   assert.equal(parse(JSON.stringify({ t: 'enter', roomId: 'r'.repeat(101) })), null);
   assert.equal(parse(JSON.stringify(lock(...Array.from({ length: 201 }, (_, i) => `u${i}`)))), null);
   assert.deepEqual(parse(JSON.stringify(lock('a'))), lock('a'));
+  assert.deepEqual(parse('{"t":"view","roomId":"r1","members":[]}'), { t: 'view', roomId: 'r1', members: [] });
   const clamped = parse(JSON.stringify({ t: 'state', roomId: 'r1', by: 'a', members: ['a'], passes: { x: 9e9 } }));
   assert.equal(clamped?.t === 'state' && clamped.passes.x, 60_000);
 });

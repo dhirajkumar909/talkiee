@@ -37,7 +37,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthProvider';
-import { getOffice, getLivekitToken, getMyRole } from '../lib/api';
+import { getOffice, getLivekitToken, getMyRole, listOfficeMembers } from '../lib/api';
 import type { MusicState, Office, PresenceState, ReactionPayload, ChatMessagePayload } from '../types';
 import { OfficeChannel } from '../office/realtime';
 import {
@@ -56,8 +56,10 @@ import {
   lockOf,
   removeMember,
   stateMessage,
+  unprotected,
   type LockMessage,
   type Locks,
+  type Views,
 } from '../office/roomLock';
 import { searchSong } from '../office/search';
 import { STATIONS } from '../office/stations';
@@ -124,9 +126,8 @@ const WAVE_COOLDOWN_MS = 5_000;
 const KNOCK_COOLDOWN_MS = 10_000;
 /** Someone listed in a locked room but seen outside it this long (ms) is dropped. */
 const LOCK_ABSENT_MS = 3_000;
-/** How often and how many times to retry a lock whose sender still looks outside. */
-const LOCK_RETRY_MS = 500;
-const LOCK_RETRIES = 4;
+/** Re-send our position this often (ms) in a locked room, so a lost update can't drop us. */
+const LOCK_POSITION_MS = 1_000;
 
 const musicKey = (officeId: string) => `talkiee:music:v2:${officeId}`;
 
@@ -307,12 +308,18 @@ export function OfficeRoom() {
   const [locks, setLocks] = useState<Locks>(new Map());
   /** Mirrors `locks` for the loops; change it only through commitLocks. */
   const locksRef = useRef<Locks>(new Map());
+  /** Who each person says may receive their audio. */
+  const [views, setViews] = useState<Views>(new Map());
+  const viewsRef = useRef<Views>(new Map());
+  /** Names from the database, which people can't fake through presence. */
+  const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
+  const memberNamesRef = useRef<Map<string, string>>(new Map());
   /** Who may currently receive our audio, as a comparable key (null = everyone). */
   const allowedKeyRef = useRef<string | null>(null);
   /** When each listed person was first seen outside their locked room. */
   const absentSinceRef = useRef<Map<string, number>>(new Map());
   const lastKnockRef = useRef<Map<string, number>>(new Map());
-  const lastSentPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastSentPosRef = useRef<{ x: number; y: number; at: number } | null>(null);
   /** The lockable room we're in, or the locked one we're standing next to. */
   const [lockTarget, setLockTarget] = useState<{ roomId: string; inside: boolean } | null>(null);
   const [knockedRoom, setKnockedRoom] = useState<string | null>(null);
@@ -518,10 +525,18 @@ export function OfficeRoom() {
       setViewingScreenShare((prev) => (prev === identity ? null : prev));
     };
     voice.onLockMessage = (from, msg) => receiveLock(from, msg);
-    voice.onPeerGone = (userId) => commitLocks(removeMember(locksRef.current, userId));
+    voice.onPeerGone = (userId) => {
+      const next = new Map(viewsRef.current);
+      next.delete(userId);
+      viewsRef.current = next;
+      setViews(next);
+      commitLocks(removeMember(locksRef.current, userId));
+    };
     voice.onConnectionChange = (state) => {
       setVoiceConnected(state === 'connected');
+      if (state === 'resuming') return;
       if (state === 'connected') {
+        announceView();
         // Repeat: right after a reconnect the first message can get lost.
         // Never while listed: peers take a sync to mean we lost our place.
         const sync = () => {
@@ -535,11 +550,14 @@ export function OfficeRoom() {
         moveToSpawn();
         toast.error('Voice dropped, so you left the locked room. Knock to go back in.');
       }
+      viewsRef.current = new Map();
+      setViews(viewsRef.current);
       commitLocks(new Map());
     };
     const vr = voiceRanges(office.layout);
     voice.setRanges(vr.hearing, vr.full);
     voiceRef.current = voice;
+    void loadMemberNames();
 
 
     // Fetch a LiveKit token from the Edge Function, connect to the SFU, publish mic.
@@ -592,6 +610,7 @@ export function OfficeRoom() {
         }
       },
       onMove: ({ userId, x, y }) => {
+        if (userId === me.userId) return; // only we decide where we are
         const p = playersRef.current.get(userId);
         if (p) {
           p.x = x;
@@ -664,6 +683,8 @@ export function OfficeRoom() {
       namesRef.current.clear();
       locksRef.current = new Map();
       setLocks(locksRef.current);
+      viewsRef.current = new Map();
+      setViews(viewsRef.current);
       allowedKeyRef.current = null;
       absentSinceRef.current.clear();
       lastSentPosRef.current = null;
@@ -717,63 +738,99 @@ export function OfficeRoom() {
     officeRef.current?.layout.items.find((it) => it.id === roomId)?.label || 'Meeting Room';
 
   // The only way lock state changes: keeps the audio restriction in step with it.
-  function commitLocks(next: Locks) {
+  function commitLocks(next: Locks, unlocked = false) {
     if (next === locksRef.current || !profile) return;
+    const before = lockOf(locksRef.current, profile.id);
+    const mine = lockOf(next, profile.id);
+    // Lost our place without an unlock: get out before our audio opens up.
+    if (before && !mine && !unlocked && roomOf(profile.id)?.id === before.roomId) {
+      moveToSpawn();
+      toast.info(`${roomName(before.roomId)} is locked`);
+    }
     locksRef.current = next;
     setLocks(next);
-    const mine = lockOf(next, profile.id);
     const allowed = mine ? [...mine.members].filter((uid) => uid !== profile.id).sort() : null;
-    const key = allowed && allowed.join(',');
+    const key = mine && `${mine.roomId}:${allowed!.join(',')}`;
     if (key === allowedKeyRef.current) return;
     allowedKeyRef.current = key;
     voiceRef.current?.allowOnly(allowed);
+    if (mine) announceView();
+    else if (before) void voiceRef.current?.sendLock({ t: 'view', roomId: before.roomId, members: [] });
   }
+
+  // Tell everyone who our audio goes to, but only once the server can enforce it.
+  function announceView() {
+    const mine = profile && lockOf(locksRef.current, profile.id);
+    if (!mine || !voiceRef.current?.online) return;
+    void voiceRef.current.sendLock({ t: 'view', roomId: mine.roomId, members: [...mine.members] });
+  }
+
+  const lockContext = () => ({ now: Date.now(), me: profile!.id, myRoomId: roomOf(profile!.id)?.id ?? null });
 
   // Apply a lock message as ourselves and, if the rules accept it, tell everyone.
   function dispatchLock(msg: LockMessage) {
     if (!profile) return;
-    const next = applyLockMessage(locksRef.current, profile.id, msg, {
-      now: Date.now(),
-      senderRoomId: roomOf(profile.id)?.id ?? null,
-    });
+    const next = applyLockMessage(locksRef.current, profile.id, msg, lockContext());
     if (next === locksRef.current) return;
-    commitLocks(next);
+    // Send first: peers must know the list before they see our view of it.
     void voiceRef.current?.sendLock(msg);
+    commitLocks(next, msg.t === 'unlock');
   }
 
-  function receiveLock(from: string, msg: LockMessage, retriesLeft = LOCK_RETRIES) {
-    if (!profile) return;
-    const now = Date.now();
-    const senderRoomId = roomOf(from)?.id ?? null;
-    // Positions travel separately and can arrive after the lock itself.
-    if (msg.t === 'lock' && senderRoomId !== msg.roomId) {
-      if (retriesLeft > 0) window.setTimeout(() => receiveLock(from, msg, retriesLeft - 1), LOCK_RETRY_MS);
+  function receiveLock(from: string, msg: LockMessage) {
+    const layout = officeRef.current?.layout;
+    if (!profile || !layout) return;
+    if (msg.t === 'view') {
+      viewsRef.current = new Map(viewsRef.current).set(from, msg);
+      setViews(viewsRef.current);
       return;
     }
+    // The spawn room can't be locked, or people would keep arriving inside it.
+    if ((msg.t === 'lock' || msg.t === 'state') && spawnIsInside(layout, msg.roomId)) return;
     const before = locksRef.current;
-    commitLocks(applyLockMessage(before, from, msg, { now, senderRoomId }));
+    commitLocks(applyLockMessage(before, from, msg, lockContext()), msg.t === 'unlock');
 
     if (msg.t === 'sync') {
       const mine = lockOf(locksRef.current, profile.id);
-      if (mine) void voiceRef.current?.sendLock(stateMessage(mine, now), [from]);
+      if (mine) void voiceRef.current?.sendLock(stateMessage(mine, Date.now()), [from]);
     } else if (msg.t === 'admit' && msg.userId === profile.id && locksRef.current !== before) {
       toast.success(`You can go into ${roomName(msg.roomId)}`);
     } else if (msg.t === 'knock') {
       const lock = locksRef.current.get(msg.roomId);
       if (!lock?.members.has(profile.id) || lock.members.has(from)) return;
+      const now = Date.now();
       if (now - (lastKnockRef.current.get(from) ?? 0) < KNOCK_COOLDOWN_MS) return;
       lastKnockRef.current.set(from, now);
-      playChime();
-      notifyRequest({
-        id: `knock-${from}`,
-        title: `${namesRef.current.get(from) ?? 'Someone'} is knocking`,
-        icon: '✊',
-        actionLabel: 'Let in',
-        onAction: () => dispatchLock({ t: 'admit', roomId: msg.roomId, userId: from }),
-        desktop: notificationsEnabledRef.current,
-        officeName: officeRef.current?.name,
-      });
+      void showKnock(from, msg.roomId);
     }
+  }
+
+  // Names in presence are self-declared, so lock decisions use the member list.
+  async function loadMemberNames() {
+    if (!id) return;
+    try {
+      const list = await listOfficeMembers(id);
+      memberNamesRef.current = new Map(
+        list.map(({ profile: p }) => [p.id, `${p.display_name} (@${p.username})`]),
+      );
+      setMemberNames(memberNamesRef.current);
+    } catch (err) {
+      console.warn('Could not load member names:', err);
+    }
+  }
+
+  async function showKnock(from: string, roomId: string) {
+    if (!memberNamesRef.current.has(from)) await loadMemberNames();
+    playChime();
+    notifyRequest({
+      id: `knock-${from}`,
+      title: `${memberNamesRef.current.get(from) ?? 'Someone we could not identify'} is knocking`,
+      icon: '✊',
+      actionLabel: 'Let in',
+      onAction: () => dispatchLock({ t: 'admit', roomId, userId: from }),
+      desktop: notificationsEnabledRef.current,
+      officeName: officeRef.current?.name,
+    });
   }
 
   function moveToSpawn() {
@@ -1083,9 +1140,10 @@ export function OfficeRoom() {
 
       // Movement broadcasts are throttled, so the last step may be unsent.
       const sent = lastSentPosRef.current;
-      if (sent?.x !== me.x || sent.y !== me.y) {
+      const stale = lockOf(locksRef.current, profile.id) && Date.now() - (sent?.at ?? 0) >= LOCK_POSITION_MS;
+      if (stale || sent?.x !== me.x || sent.y !== me.y) {
         channelRef.current?.sendMove(me.x, me.y);
-        lastSentPosRef.current = { x: me.x, y: me.y };
+        lastSentPosRef.current = { x: me.x, y: me.y, at: Date.now() };
       }
       reconcileLocks();
 
@@ -1309,7 +1367,12 @@ export function OfficeRoom() {
         drawSpeakerPulses(ctx, layout, performance.now(), mutedSpeakersRef.current, playingSpeakersRef.current);
         const myRoom = roomAt(layout, me.x, me.y);
         if (myRoom) highlightRoom(ctx, myRoom);
-        drawRoomLocks(ctx, layout, new Set(locksRef.current.keys()));
+        const lockedIds = new Set(locksRef.current.keys());
+        const myLock = lockOf(locksRef.current, profile.id);
+        if (myLock && (!voiceRef.current?.online || unprotected(myLock, viewsRef.current, profile.id).length > 0)) {
+          lockedIds.delete(myLock.roomId); // not confirmed private yet
+        }
+        drawRoomLocks(ctx, layout, lockedIds);
         drawAvatars(
           ctx,
           playersRef.current,
@@ -1350,6 +1413,7 @@ export function OfficeRoom() {
   const earshot = others.filter((r) => r.connected);
   const away = others.filter((r) => !r.connected);
   const targetLock = lockTarget ? locks.get(lockTarget.roomId) : undefined;
+  const nameOf = (uid: string) => memberNames.get(uid) ?? 'Someone we could not identify';
   const talking = roster.filter((r) => !r.muted && !r.deafened).length;
 
   return (
@@ -1558,8 +1622,15 @@ export function OfficeRoom() {
               mode={!lockTarget.inside ? 'outside' : targetLock ? 'locked' : 'unlocked'}
               roomName={roomName(lockTarget.roomId)}
               memberNames={[...(targetLock?.members ?? [])].map((uid) =>
-                uid === profile?.id ? 'You' : namesRef.current.get(uid) ?? 'Someone',
+                uid === profile?.id ? 'You' : nameOf(uid),
               )}
+              waitingFor={
+                !targetLock || !profile
+                  ? []
+                  : voiceConnected
+                  ? unprotected(targetLock, views, profile.id).map(nameOf)
+                  : ['your voice connection']
+              }
               disabledReason={
                 !voiceConnected
                   ? 'Voice is not connected'
